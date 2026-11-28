@@ -62,7 +62,9 @@ from PIL import Image, ImageDraw
 
 W, H = 640, 360
 ROOT = Path(__file__).resolve().parents[2]
-TOOL = ROOT / 'src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll'
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.append(str(ROOT / 'tools'))   # efktool
+import efktool  # noqa: E402
 ALIGN_MARGIN = 0.08   # aligned score must beat the one 3 frames off by this (one frame off: 375 69% vs 41%, 393 68% vs 56%)
 ALIGN_HIGH = 0.85     # ... or be this high: a lingering chain (Chain Currents) matches itself a frame later too
 KEEP = r'(?i)(LightningBolt|LightningBeam|Lightning_-12_3|BoltCore|BoltReference|ProcBolt)'
@@ -342,6 +344,7 @@ def isolated_copy(src, out_dir, keep, served_name=None):
     """Build a copy of `src` with every drawn node hidden except those whose texture matches `keep`. Returns
     (copy path, [kept node names]), or (None, []) if no node matches."""
     import re
+    TOOL = efktool.for_file(src)       # the build that keeps the effect's own format
     dump = subprocess.run(['dotnet', str(TOOL), 'dump', str(src)], capture_output=True, text=True,
                           encoding='utf-8', errors='replace').stdout
     kept, hide, hide_mat = [], [], []

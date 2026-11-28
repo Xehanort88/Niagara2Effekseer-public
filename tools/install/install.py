@@ -34,6 +34,9 @@ import argparse, hashlib, json, re, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.append(str(ROOT / 'tools'))   # efktool
+import efktool  # noqa: E402
 
 
 def fail(msg, code=1):
@@ -72,6 +75,17 @@ def missing_inputs(spec):
             if isinstance(v, str) and v.lower().endswith(RESOURCE_EXT) and not found(v):
                 out.append(('resource', v, k))
     return out
+
+
+def spec_tool(spec):
+    """The tool build for a spec without --tool: the one that wrote its source effect (a 1.70-format build installs as
+    1.70, a 1.8 one as 1.8); the default build when the source cannot be read (the missing-input check reports it)."""
+    try:
+        src = json.loads(Path(spec).read_text(encoding='utf-8-sig'))['source']
+        beside = (Path(spec).parent / src).resolve()       # looked up as missing_inputs does
+        return efktool.for_file(beside if beside.is_file() else Path(src).resolve())
+    except (OSError, ValueError, KeyError, TypeError):
+        return efktool.DEFAULT
 
 
 def build(tool, spec, out):
@@ -222,9 +236,14 @@ def main():
     p.add_argument('--offset-x', type=int, help="the animation's offsetX (screen px); kept when omitted (0 for new animations)")
     p.add_argument('--offset-y', type=int, help="the animation's offsetY (screen px, + is down); kept when omitted (0 for new "
                    'animations). a UE 4.23 study effect: displayType 2, offsetY 130 puts its dome on the ground mid-frame')
+    p.add_argument('--align-bottom', choices=('true', 'false'),
+                   help="the animation's Align Bottom: true plays it on the target's feet, false on its middle (the "
+                        "engine's default); kept when omitted. OT2 and BD2 effects stand on the feet (origin on the "
+                        "ground, README § Building a Cascade effect)")
     p.add_argument('--scale', type=int, help="the animation's scale (%%); kept when omitted (100 for new animations). OT2: "
                    "ot2measure.py game prints the one that draws the game's screen share")
-    p.add_argument('--tool', type=Path, default=ROOT / 'src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll')
+    p.add_argument('--tool', type=Path, help='Niagara2Efk.dll (default: the build that wrote the spec\'s source effect, '
+                   'so the install keeps its format: tools/efktool.py)')
     p.add_argument('--catalogue', type=Path, default=ROOT / 'out/catalogue.json')
     p.add_argument('--work', type=Path, help='staging folder (default out/install/<effect name>)')
     p.add_argument('--ingame', action='store_true', help='play it in a real battle afterwards (tools/ingame/run.js)')
@@ -238,6 +257,8 @@ def main():
         fail('pass --name (a new animation) or --id (an existing one)', 2)
 
     project, spec = a.project.resolve(), a.spec.resolve()
+    if a.tool is None:
+        a.tool = spec_tool(spec)
     dest = a.dest.replace('\\', '/').strip('/')
     if dest.lower().endswith('.efkefc'):
         dest = dest[:-7]
@@ -335,7 +356,9 @@ def main():
         print('INSTALL OK: %s (no animation; Animations.json unchanged)' % dest)
         return
     print('4. animation')
-    offsets = {k: v for k, v in (('offsetX', a.offset_x), ('offsetY', a.offset_y), ('scale', a.scale)) if v is not None} or None
+    offsets = {k: v for k, v in (('offsetX', a.offset_x), ('offsetY', a.offset_y), ('scale', a.scale),
+                                 ('alignBottom', None if a.align_bottom is None else a.align_bottom == 'true'))
+               if v is not None} or None
     anim_id = (repoint_animation(anim_path, a.id, dest, a.display_type, offsets) if a.id is not None
                else add_animation(anim_path, dest, a.name, a.replace, a.display_type, offsets))
 

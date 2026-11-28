@@ -86,7 +86,13 @@ def ps_list_file(path, store):
     if not path.lower().endswith('.csv'):
         return os.path.abspath(path)
     out = set()
-    for r in csv.DictReader(open(path, encoding='utf-8-sig')):
+    rd = csv.DictReader(open(path, encoding='utf-8-sig'))
+    if 'DXBCChecksum' not in (rd.fieldnames or []):
+        # the export's own Content/Effect/ShaderIndex.csv has none: the digest then kept no masked draw, silently
+        # (healhpsp 8742 / 8927, 2026-11-25)
+        raise SystemExit('--ps-list %s has no DXBCChecksum column, so no masked draw would be kept: use the index of '
+                         'tools/cascade/index_ot2_shaders.py or a plain checksum list' % path)
+    for r in rd:
         if r.get('DXBCChecksum') and 'Pixel' in r.get('Stages', 'Pixel'):
             out.add(r['DXBCChecksum'].lower())
     os.makedirs(os.path.join(store, 'tmp'), exist_ok=True)
@@ -753,6 +759,18 @@ def screen_of(clip, viewport):
     return vx + (nx * 0.5 + 0.5) * vw, vy + (0.5 - ny * 0.5) * vh, nz
 
 
+def quads_per_instance(pv):
+    """How many separate quads one instance of an instanced draw holds: k when its vertices are 4k and its indices 6k
+    with k > 1 (a UE GPU sprite draw puts a tile of 16 particles in each instance: 64 vertices, 96 indices), else 1.
+    A per-instance box of such a draw spans a cluster of particles, not one: a study skill's chant sparks read 200-470 px
+    wide per 'instance' where each spark is 4-76 px (2026-11-26)."""
+    if not pv or not pv.get('inst_stride'):
+        return 1
+    nv, ni = pv.get('vertices') or 0, pv.get('num_indices') or 0
+    k = ni // 6
+    return k if k > 1 and ni == 6 * k and nv == 4 * k else 1
+
+
 def postvs(args):
     m = load(args.store, args.capture)
     r = find_row(m, args.eid, args.capture)
@@ -763,6 +781,11 @@ def postvs(args):
                                 json.dumps({k: v for k, v in pv.items() if k != 'layout'})))
     if f is None:
         return
+    k = quads_per_instance(pv)
+    if k > 1 and not args.group and not args.per_instance:
+        args.group = 4
+        print('each instance holds %d quads (a GPU sprite tile): one row per quad (4 vertices); --per-instance for one '
+              'box per instance, which spans a cluster of particles' % k)
     for x in lay or []:
         print('  +%-4d %-18s %s x%d %s' % (x['offset'], '%s%d' % (x['name'], x['index']), x['type'], x['comps'],
                                           x['system'] if x['system'] != 'Undefined' else ''))
@@ -1275,6 +1298,8 @@ def main():
     p.add_argument('--csv')
     p.add_argument('--attr', help='also print this output attribute (e.g. TEXCOORD1) of each group\'s first vertex')
     p.add_argument('--group', type=int, help='vertices per particle when the draw is not instanced (e.g. 4 or 6)')
+    p.add_argument('--per-instance', action='store_true',
+                   help='one row per instance even when an instance holds several quads (a GPU sprite tile)')
     p.add_argument('--limit', type=int, default=40)
     p.set_defaults(fn=postvs)
     p = sub.add_parser('niagara')

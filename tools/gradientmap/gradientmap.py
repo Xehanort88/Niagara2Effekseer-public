@@ -31,7 +31,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TOOL = ROOT / 'src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll'
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.append(str(ROOT / 'tools'))   # efktool
+import efktool  # noqa: E402
 ADVANCED = ['AlphaTextureParam', 'UVDistortionTextureParam', 'BlendTextureParams', 'AlphaCutoffParam',
             'FalloffParam', 'SoftParticleParams']
 WRAP = {'repeat': 0, 'clamp': 1}
@@ -278,6 +280,7 @@ def plan(args):
     out = Path(args.out).resolve()
     require(effect.is_file(), 'Missing effect: ' + str(effect))
     require(ramp.is_file(), 'Missing ramp: ' + str(ramp))
+    args.tool = args.tool or efktool.for_file(effect)      # the build that keeps the effect's own format
     r = subprocess.run(['dotnet', str(args.tool), 'dump', str(effect)], capture_output=True, text=True,
                        encoding='utf-8')
     require(r.returncode == 0, 'dump failed: ' + (r.stderr or r.stdout)[-2000:])
@@ -344,7 +347,8 @@ def parser():
     q.add_argument('--only', help='comma list of node paths to convert (others kept)')
     q.add_argument('--skip', help='comma list of node paths to keep as they are')
     q.add_argument('--catalogue', help='out/catalogue.json, to resolve texture paths')
-    q.add_argument('--tool', default=str(DEFAULT_TOOL), help='Niagara2Efk.dll used for dump')
+    q.add_argument('--tool', help='Niagara2Efk.dll used for dump (default: the build that wrote the effect, so the '
+                                  'edit keeps its format: tools/efktool.py)')
     return p
 
 

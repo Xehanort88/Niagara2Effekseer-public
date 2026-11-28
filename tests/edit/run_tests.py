@@ -788,6 +788,19 @@ class Suite:
         require((data["LimitFindings"], data["Complete"]) == (1 if over else 0, True),
                 f"LimitFindings/Complete {data['LimitFindings']}/{data['Complete']}")
 
+    def depth_offset(self, far):
+        """RPGReactor's battle camera sits 10.83 units from the effect with its near plane at 10.4545; a DepthOffset
+        of that or more moves the particle past it and it never draws. edit warns, lint prints DEPTH (a warning: the
+        exit status stays 0); just under the plane neither speaks."""
+        value = 10.46 if far else 10.44
+        out = self.edit(self.spec({"node": "0", "set": {"DepthValues/DepthOffset": value}}))
+        warning = f"DepthOffset {value} >= 10.4545"
+        require(("WARNING: node 0" in self.edit_stdout and warning in self.edit_stdout) == far,
+                f"edit DepthOffset warning {'missing' if far else 'unexpected'}: {self.edit_stdout[-300:]}")
+        result = self.tool("lint", out, "--strict", code=0)
+        require(("DEPTH node 0" in result.stdout and warning in result.stdout) == far,
+                f"lint DEPTH line {'missing' if far else 'unexpected'}: {result.stdout[-300:]}")
+
     def unchanged(self):
         for source, data in self.sources.items():
             require(source.read_bytes() == data, f"fixture source modified: {source}")
@@ -873,6 +886,8 @@ class Suite:
         yield "lint_incomplete_corpus_noted", self.lint_incomplete_corpus
         yield "element_limit_1025_rendering_nodes_refused", lambda: self.element_limit(True)
         yield "element_limit_1024_rendering_nodes_pass", lambda: self.element_limit(False)
+        yield "depth_offset_past_near_plane_warned", lambda: self.depth_offset(True)
+        yield "depth_offset_under_near_plane_quiet", lambda: self.depth_offset(False)
         yield "source_fixtures_unchanged", self.unchanged
         yield "material_uniforms_float1_to_float4_textures_and_copy", self.material_values
         for bad in ('name', 'width', 'kind', 'missing_texture', 'nonfinite', 'not_file'):

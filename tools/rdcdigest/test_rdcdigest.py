@@ -206,6 +206,43 @@ def main():
     r = {'postvs': {'vs': {'vertex': 'cc', 'stride': 24, 'vertices': 4, 'inst_stride': 96, 'layout': 'L'}}}
     _, lay, f = rdcdigest.postvs_data(store, m, r)
     check('postvs grouping', f.shape == (3, 4, 6) and f[2, 3, 5] == 71 and lay[1]['offset'] == 16)
+    # a GPU sprite tile (2026-11-26): 16 quads per instance (64 vertices, 96 indices) is read per quad, a CPU sprite
+    # (one quad), a mesh instance (130 vertices, 384 indices) or a non-instanced draw stays per instance
+    k = rdcdigest.quads_per_instance
+    check('postvs: a GPU sprite tile holds 16 quads per instance',
+          k({'inst_stride': 6400, 'vertices': 64, 'num_indices': 96}) == 16)
+    check('postvs: one quad, a mesh or a non-instanced draw is one row per instance',
+          [k({'inst_stride': 400, 'vertices': 4, 'num_indices': 6}),
+           k({'inst_stride': 0, 'vertices': 130, 'num_indices': 384}),
+           k({'inst_stride': 9000, 'vertices': 130, 'num_indices': 384}),
+           k({'vertices': 64, 'num_indices': 96}), k(None)] == [1, 1, 1, 1, 1])
+    tile = np.zeros((2, 8, 4), np.float32)                                 # 2 instances x 2 quads x 4 vertices
+    tile[..., 3] = 1.0
+    for q in range(4):
+        tile.reshape(-1, 4, 4)[q, :, 0] = [q * 0.1, q * 0.1 + 0.02, q * 0.1, q * 0.1 + 0.02]
+    open(os.path.join(store, 'blobs', 'postvs', 'tile.bin'), 'wb').write(tile.tobytes())
+    tm = {'tables': {'postvs_layout': {'T': [{'name': 'SV_Position', 'index': 0, 'offset': 0, 'comps': 4,
+                                              'type': 'Float', 'system': 'Position'}]}},
+          'draws': [{'eid': 5, 'viewport': [0, 0, 1000, 1000, 0, 1],
+                     'postvs': {'vs': {'vertex': 'tile', 'stride': 16, 'vertices': 8, 'num_indices': 12,
+                                       'inst_stride': 128, 'layout': 'T'}}}]}
+    import io
+    import contextlib
+    from types import SimpleNamespace
+    out = io.StringIO()
+    old_load, old_find = rdcdigest.load, rdcdigest.find_row
+    rdcdigest.load = lambda s, c: tm
+    rdcdigest.find_row = lambda m_, e, c: m_['draws'][0]
+    try:
+        for per in (False, True):
+            with contextlib.redirect_stdout(out):
+                rdcdigest.postvs(SimpleNamespace(store=store, capture='c', eid=5, gs=False, group=None,
+                                                 per_instance=per, attr=None, limit=40, csv=None))
+    finally:
+        rdcdigest.load, rdcdigest.find_row = old_load, old_find
+    txt = out.getvalue()
+    check('postvs: a tile draw prints one row per quad by default and says so, --per-instance one per instance',
+          'each instance holds 2 quads' in txt and '4 group of 4(s)' in txt and '2 instance(s)' in txt, txt)
 
     # Niagara particle data: SoA at a stride wider than the particle count, an unbound attribute (-1), one in
     # the half buffer (top bit set), and the spin between Rotation and PrevRotation.
@@ -331,6 +368,27 @@ def main():
     import index_tests
     index_tests.run(work, check, dds_dx10)
 
+    # 2026-11-25: --ps-list with the export's own ShaderIndex.csv (no checksums) kept no masked draw, silently
+    import csv as _csv
+    good, bad = os.path.join(work, 'index-good.csv'), os.path.join(work, 'index-hlsl-only.csv')
+    with open(good, 'w', newline='', encoding='utf-8') as f:
+        w = _csv.DictWriter(f, fieldnames=['Material', 'Stages', 'DXBCChecksum'])
+        w.writeheader()
+        w.writerow({'Material': 'A', 'Stages': 'SF_Pixel', 'DXBCChecksum': 'AB12'})
+        w.writerow({'Material': 'A', 'Stages': 'SF_Vertex', 'DXBCChecksum': 'CD34'})
+    with open(bad, 'w', newline='', encoding='utf-8') as f:
+        w = _csv.DictWriter(f, fieldnames=['Material', 'Stages', 'HLSLPath'])
+        w.writeheader()
+        w.writerow({'Material': 'A', 'Stages': 'SF_Pixel', 'HLSLPath': 'a.hlsl'})
+    p = rdcdigest.ps_list_file(good, work)
+    check('ps-list: a checksum index gives its pixel checksums only', open(p).read().split() == ['ab12'], open(p).read())
+    try:
+        rdcdigest.ps_list_file(bad, work)
+        got = 'accepted'
+    except SystemExit as e:
+        got = str(e)
+    check('ps-list: an index without DXBCChecksum is refused, not read as no masked draw',
+          'DXBCChecksum' in got and 'index_ot2_shaders.py' in got, got)
     print('%d failure(s)' % len(FAILS))
     return 1 if FAILS else 0
 

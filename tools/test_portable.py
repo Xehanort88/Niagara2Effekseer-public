@@ -71,6 +71,59 @@ def test_runner_counts_na_as_pass():
     check('run_all_tests: an n/a line is not a SKIP', got == 'PASS', got)
 
 
+def test_runner_reports_unregistered_suite(work):
+    """A test_* file no Suite runs must be reported (and makes the runner exit 2), so a new suite cannot be left
+    out silently; the repository itself has none."""
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import run_all_tests
+    check('run_all_tests: every test file in the repository is registered', run_all_tests.unregistered() == [],
+          run_all_tests.unregistered())
+    fake = work / 'unregistered'
+    (fake / 'tools' / 'newtool').mkdir(parents=True)
+    (fake / 'tools' / 'newtool' / 'test_newtool.py').write_text('print("0 failure(s)")', encoding='utf-8')
+    (fake / 'tools' / 'node_modules').mkdir()
+    (fake / 'tools' / 'node_modules' / 'test_dep.js').write_text('', encoding='utf-8')
+    real = run_all_tests.ROOT
+    run_all_tests.ROOT = fake
+    try:
+        got = run_all_tests.unregistered()
+    finally:
+        run_all_tests.ROOT = real
+    check('run_all_tests: a new test file outside SUITES is reported, node_modules ignored',
+          got == ['tools/newtool/test_newtool.py'], got)
+
+
+def test_runner_finds_bd2_master(work):
+    """2026-11-27: the test_ue423* suites take the BD2 export's master material when no --master is given (they showed
+    NOT RUN on a machine that had the export); without the export they still say where they looked; --master wins."""
+    sys.path.insert(0, str(ROOT / 'tools'))
+    import run_all_tests as R
+    from types import SimpleNamespace
+    root = work / 'bd2exports'
+    master = root / R.BD2_MASTER
+    master.parent.mkdir(parents=True, exist_ok=True)
+    master.write_bytes(b'')
+    old = os.environ.get('NIAGARA_EXPORTS')
+    try:
+        os.environ['NIAGARA_EXPORTS'] = str(root)
+        got = R.ue423_extra('base')(SimpleNamespace(master=None, base=None))
+        check('run_all_tests: the BD2 export master found under NIAGARA_EXPORTS',
+              got == (['--master', str(master)], None), got)
+        mine = work / 'mine.uexp'
+        got2 = R.ue423_extra('base')(SimpleNamespace(master=mine, base=Path('b.uexp')))
+        check('run_all_tests: --master given wins (even when missing: the suite then fails on it), --base passed on',
+              got2 == (['--master', str(mine), '--base', 'b.uexp'], None), got2)
+        os.environ['NIAGARA_EXPORTS'] = str(work / 'no-export-here')
+        got3 = R.ue423_extra()(SimpleNamespace(master=None))
+        check('run_all_tests: without the export, NOT RUN names the path it looked for',
+              got3[0] == [] and 'not found' in got3[1] and 'no-export-here' in got3[1], got3)
+    finally:
+        if old is None:
+            os.environ.pop('NIAGARA_EXPORTS', None)
+        else:
+            os.environ['NIAGARA_EXPORTS'] = old
+
+
 def test_for_subprocess():
     spec = {'edits': [{'set': {'Tex': 'E:/x/t.png', 'Name': 'plain', 'N': 3}}, 'D:\\y\\m.efkmodel', 'rel/a.png']}
     got = portpath.for_subprocess(spec)
@@ -278,6 +331,8 @@ def main():
     test_split_after_repo(work)
     test_under()
     test_runner_counts_na_as_pass()
+    test_runner_reports_unregistered_suite(work)
+    test_runner_finds_bd2_master(work)
     test_native()
     test_for_subprocess()
     test_find(work)

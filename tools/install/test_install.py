@@ -28,7 +28,7 @@ def require(cond, msg):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--work', required=True, type=Path)
-    p.add_argument('--tool', type=Path, default=ROOT / 'src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll')
+    p.add_argument('--tool', type=Path, default=ROOT / 'src/Niagara2Efk1803/bin/Release/net9.0/Niagara2Efk.dll')
     a = p.parse_args()
     work = a.work.resolve()
     if work.exists():
@@ -117,6 +117,25 @@ def main():
     scaled = json.loads((project / 'data/Animations.json').read_text())
     require(r.returncode == 0 and scaled[:-1] == added[:-1] and scaled[-1] == dict(added[-1], scale=53), r.stdout + r.stderr)
     passed += 1; print('PASS --scale on --replace --id sets that animation\'s scale only')
+    # --align-bottom (2026-11-28): Align Bottom stands the effect on the target's feet, where OT2's effects stand; kept
+    # when omitted, set and cleared on that animation only
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'), '--project', str(project), '--spec', str(spec),
+                        '--dest', 'Edited/Screen/T', '--id', str(added[-1]['id']), '--replace', '--align-bottom', 'true',
+                        '--tool', str(a.tool), '--work', str(work / 'stage-screen')], capture_output=True, text=True)
+    footed = json.loads((project / 'data/Animations.json').read_text())
+    r2 = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'), '--project', str(project), '--spec', str(spec),
+                         '--dest', 'Edited/Screen/T', '--id', str(added[-1]['id']), '--replace', '--scale', '60',
+                         '--tool', str(a.tool), '--work', str(work / 'stage-screen')], capture_output=True, text=True)
+    kept = json.loads((project / 'data/Animations.json').read_text())
+    r3 = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'), '--project', str(project), '--spec', str(spec),
+                         '--dest', 'Edited/Screen/T', '--id', str(added[-1]['id']), '--replace', '--align-bottom', 'false',
+                         '--tool', str(a.tool), '--work', str(work / 'stage-screen')], capture_output=True, text=True)
+    middle = json.loads((project / 'data/Animations.json').read_text())
+    require(r.returncode == 0 and footed[:-1] == scaled[:-1] and footed[-1] == dict(scaled[-1], alignBottom=True)
+            and r2.returncode == 0 and kept[-1] == dict(footed[-1], scale=60)
+            and r3.returncode == 0 and middle[:-1] == scaled[:-1] and middle[-1] == dict(kept[-1], alignBottom=False),
+            r.stdout + r.stderr + r2.stdout + r2.stderr + r3.stdout + r3.stderr)
+    passed += 1; print('PASS --align-bottom true / false sets Align Bottom on that animation only, kept when omitted')
 
     png(src / 'tex/Glow.png', 64)          # regenerated under the same name: the project's copy is now stale
     out = install('--replace', code=1)

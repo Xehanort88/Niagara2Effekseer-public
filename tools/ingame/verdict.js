@@ -20,6 +20,10 @@ function verdict(r) {
   // the game, 2026-11-18). Preview a build folder with --map (preview.py capture --efk) instead.
   if (r.missingEffectFiles && r.missingEffectFiles.length)
     failures.push(`effect resources not found (${r.missingEffectFiles.length}): ${r.missingEffectFiles.slice(0, 4).join(', ')}${r.missingEffectFiles.length > 4 ? ', ...' : ''} (--sub serves only the named file and loads its materials, textures and models from the project folder: serve the build's folder with --map, e.g. preview.py capture --efk)`);
+  // a shader the GPU refused (page.js hooks compileShader / linkProgram): an Effekseer material that fails prints
+  // nothing and draws its sprites as flat coloured quads, so the capture is not the effect (2026-11-24)
+  if (r.shaderErrors && r.shaderErrors.length)
+    failures.push(`${r.shaderErrors.length} shader(s) failed to compile or link (a failed material draws flat quads): ${r.shaderErrors[0]}`);
   const measured = !r.timeout && !r.pageError && !r.runnerError;
   if (measured && !r.cold && !r.capture) failures.push('result has neither time nor capture data');
   for (const k of ['cold', 'warm']) {

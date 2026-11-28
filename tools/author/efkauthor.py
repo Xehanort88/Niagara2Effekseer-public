@@ -29,7 +29,11 @@ except ImportError:      # a copy of this file without tools/portpath.py: specs 
     portpath = None
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TOOL = ROOT / 'src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll'
+if str(ROOT / 'tools') not in sys.path:
+    sys.path.append(str(ROOT / 'tools'))   # efktool
+import efktool  # noqa: E402
+
+DEFAULT_TOOL = efktool.DEFAULT     # the 1.8 build since 2026-11-27; pass tool=efktool.TOOL_170 for a 1.70 file
 ROWS = ('Upper', 'Middle', 'Lower')
 COLUMNS = ('Left', 'Center', 'Right')
 FLOOR_TILT = 65          # degrees on X: the battle camera looks straight ahead, flat floor parts are edge-on

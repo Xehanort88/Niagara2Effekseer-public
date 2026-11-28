@@ -188,7 +188,7 @@ class Plan(unittest.TestCase):
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('--work', type=Path, required=True)
-    p.add_argument('--tool', type=Path, default=g.DEFAULT_TOOL)
+    p.add_argument('--tool', type=Path, default=g.efktool.DEFAULT)
     args = p.parse_args()
     WORK = args.work.resolve()
     WORK.mkdir(parents=True, exist_ok=True)
