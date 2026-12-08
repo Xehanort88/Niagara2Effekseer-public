@@ -18,6 +18,8 @@ function verdict(r) {
   // engine reports no error. --sub serves only the named file; its resources load from the project folder, so a build
   // whose material code changed (a new hashed name) drew its layers flat (spark isolates of a study effect read 0.006 of
   // the game, 2026-11-18). Preview a build folder with --map (preview.py capture --efk) instead.
+  if (r.unusedOverrides && r.unusedOverrides.length)
+    failures.push(`override(s) never requested: ${r.unusedOverrides.join(', ')} (the page never asked for that URL, so it played the project's own file; check the path)`);
   if (r.missingEffectFiles && r.missingEffectFiles.length)
     failures.push(`effect resources not found (${r.missingEffectFiles.length}): ${r.missingEffectFiles.slice(0, 4).join(', ')}${r.missingEffectFiles.length > 4 ? ', ...' : ''} (--sub serves only the named file and loads its materials, textures and models from the project folder: serve the build's folder with --map, e.g. preview.py capture --efk)`);
   // a shader the GPU refused (page.js hooks compileShader / linkProgram): an Effekseer material that fails prints

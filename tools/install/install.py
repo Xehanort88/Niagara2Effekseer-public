@@ -11,9 +11,18 @@ Steps, each of which stops the install on failure:
   2. `lint --strict --catalogue` the staged build;
   2b. refuse a staged material with a known trap (tools/hlslcheck/traps.py: integer literals GLSL ES refuses, the
      port's facing test on a depth-squashed normal);
+  2c. check each resource the staged build wrote against the folder it goes into. The resource copier never
+     overwrites a different file of the same name; it saves this build's under a hash suffix (<stem>_<6 hex>). When
+     no other effect in that folder reads the same-named file, it is a stale copy: refuse, naming it. When another
+     effect reads it (variants sharing one folder), stage again beside copies of those files (and their renamed
+     siblings) with `edit --shared-folder`, so the staged build makes the copier's exact choices; refuse if that build
+     would rewrite a file another effect reads; lint and traps run on that build;
   3. refuse if <project>/effects/<dest>.efkefc exists, unless --replace;
   4. build the spec straight into the project (resources are copied beside it, one shared Texture/ per folder)
-     and require it to be byte-identical to the staged build;
+     and require it to be byte-identical to the staged build, and every file already there that it writes to hold
+     what it held (the effect itself and its sidecar on --replace aside). Steps 4, 4b and 5 are one: if any of them
+     fails, the files this run created are removed and the ones it overwrote restored from a backup in --work, so a
+     failed install leaves the project as it was;
   5. add the animation to data/Animations.json, or with --replace keep the entry that already plays this effect,
      or with --id N point existing animation N at this effect (moving an effect to another folder: its name,
      sounds, flashes and timings stay; the old file is left for you to delete).
@@ -30,7 +39,7 @@ Steps, each of which stops the install on failure:
      the id preloaded (run.js --preload-id), the first-cast freeze a player sees with the plugin covering it.
 Standard library only. Prints the animation id.
 """
-import argparse, hashlib, json, re, shutil, subprocess, sys
+import argparse, glob, hashlib, json, re, shutil, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,9 +48,96 @@ if str(ROOT / 'tools') not in sys.path:
 import efktool  # noqa: E402
 
 
+_undo = None     # set while files are going into the project (ProjectWrite.undo): a failure puts them back first
+
+
 def fail(msg, code=1):
+    global _undo
+    if _undo is not None:
+        undo, _undo = _undo, None
+        msg += '\n' + undo()
     print('INSTALL FAIL: ' + msg, flush=True)
     sys.exit(code)
+
+
+RENAMED = r'_[0-9A-Fa-f]{6}'     # the resource copier's suffix for a same-named different file already there
+
+
+def renamed_siblings(path):
+    """Copies the resource copier saved beside `path` under its suffix, any extension (a model's .efkmodel and its
+    authored mesh share one)."""
+    stem = re.escape(path.stem)
+    return sorted(p for p in path.parent.glob(glob.escape(path.stem) + '_*')
+                  if p.is_file() and re.fullmatch(stem + RENAMED + r'\.[^.]+', p.name, re.IGNORECASE))
+
+
+def readers(folder, rel, skip):
+    """The effects in `folder` (not `skip`) whose saved resource paths name `rel` (Texture/Glow.png), under any
+    extension (a model is saved under its authored spelling). Effects store them as UTF-16 relative paths."""
+    needle = (rel.rsplit('.', 1)[0] + '.').lower().encode('utf-16-le')
+    return sorted(e.name for e in folder.glob('*.efkefc') if e.resolve() != skip and needle in e.read_bytes().lower())
+
+
+def staged_files(folder, effect):
+    return sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file() and p != effect)
+
+
+class ProjectWrite:
+    """Everything steps 3 and 4 write into the project, put back as it was when the install stops: the files the
+    staged build says the install writes (the effect, its sidecar, its resources) are backed up when they exist, and
+    any new file in the folders it writes into that is one of those, or a renamed copy of one, is removed."""
+
+    def __init__(self, paths, backup):
+        self.paths = sorted({Path(p) for p in paths})
+        self.folders = sorted({p.parent for p in self.paths})
+        self.backup = backup
+        self.saved, self.before, self.made = {}, {}, []
+
+    def begin(self):
+        self.backup.mkdir(parents=True)
+        for i, p in enumerate(self.paths):
+            if p.is_file():
+                self.saved[p] = self.backup / ('%04d_%s' % (i, p.name))
+                shutil.copy2(p, self.saved[p])
+        for d in self.folders:
+            self.before[d] = {f.name.lower() for f in d.iterdir()} if d.is_dir() else set()
+            while not d.exists() and d not in self.made:
+                self.made.append(d)
+                d = d.parent
+        self.made.sort(key=lambda d: len(d.parts), reverse=True)
+
+    def ours(self, f):
+        """A file this run may have created: one of its paths, or a copy the copier renamed from one."""
+        names = {p.name.lower() for p in self.paths if p.parent == f.parent}
+        return f.name.lower() in names or any(re.fullmatch(re.escape(Path(n).stem) + RENAMED + r'\.[^.]+', f.name, re.IGNORECASE)
+                                              for n in names)
+
+    def changed(self, allowed=()):
+        """Files that were there before and no longer hold what they held, other than `allowed`."""
+        return [p for p, c in self.saved.items() if p not in allowed and (not p.is_file() or p.read_bytes() != c.read_bytes())]
+
+    def undo(self):
+        removed, restored, left = [], [], []
+        for d in self.folders:
+            if not d.is_dir():
+                continue
+            for f in d.iterdir():
+                if f.is_file() and f.name.lower() not in self.before[d] and f not in self.saved:
+                    (removed if self.ours(f) else left).append(f)
+        for f in removed:
+            f.unlink()
+        for p, c in self.saved.items():
+            if not p.is_file() or p.read_bytes() != c.read_bytes():
+                shutil.copy2(c, p)
+                restored.append(p)
+        for d in self.made:
+            if d.is_dir() and not any(d.iterdir()):
+                d.rmdir()
+        msg = 'nothing of this install is left in the project: %d new file(s) removed, %d restored from %s' % (
+            len(removed), len(restored), self.backup)
+        if left:
+            msg += '\n  new files this install did not write were left alone: ' + ', '.join(str(f) for f in left)
+        return msg
 
 
 def run(args, **kw):
@@ -88,15 +184,34 @@ def spec_tool(spec):
         return efktool.DEFAULT
 
 
-def build(tool, spec, out):
-    r = run(['dotnet', tool, 'edit', spec, out])
+def build(tool, spec, out, shared=False):
+    """edit spec -> out; shared: the output folder's resources are other effects' too (edit --shared-folder)."""
+    r = run(['dotnet', tool, 'edit', spec, out] + (['--shared-folder'] if shared else []))
     verify = [l for l in r.stdout.splitlines() if l.startswith('VERIFY')]
     if r.returncode != 0 or not verify or not verify[-1].startswith('VERIFY OK'):
         fail('edit %s -> %s exit %d\n%s\n%s' % (spec, out, r.returncode, r.stdout[-1500:], r.stderr[-1500:]))
     for line in r.stdout.splitlines():
-        if line.startswith('WARNING'):
+        if line.startswith('WARNING') or line.startswith('SHARED'):
             print('  ' + line)
     return verify[-1]
+
+
+def check_staged(a, effect):
+    """Steps 2 and 2b on a staged build: lint --strict and the material traps."""
+    lint_args = ['dotnet', a.tool, 'lint', effect, '--strict']
+    if a.catalogue.exists():
+        lint_args += ['--catalogue', a.catalogue]
+    r = run(lint_args)
+    summary = [l for l in r.stdout.splitlines() if l.startswith('LINT')]
+    print('  ' + (summary[-1] if summary else r.stdout.strip()[-200:]))
+    if r.returncode != 0:
+        fail('lint exit %d\n%s' % (r.returncode, r.stdout[-1500:]))
+    print('2b. material traps (tools/hlslcheck/traps.py)')
+    mats = sorted(effect.parent.rglob('*.efkmat'))
+    r = run([sys.executable, ROOT / 'tools/hlslcheck/traps.py'] + mats) if mats else None
+    print('  ' + ((r.stdout.strip().splitlines() or [''])[-1] if r else 'no file materials'))
+    if r is not None and r.returncode != 0:
+        fail('a material has a known trap (it compiles but draws wrong in the game):\n%s' % r.stdout[-1500:])
 
 
 def add_animation(anim_path, effect_name, name, replace, display_type=None, offsets=None):
@@ -191,6 +306,8 @@ def hdr_sidecar(path, fallback):
             bad.append('bloom.intensity must be a number >= 0')
         if not (num(b.get('radiusScale', 1)) and b.get('radiusScale', 1) > 0):
             bad.append('bloom.radiusScale must be a number > 0')
+        if 'downsample' in b and b['downsample'] not in ('low', 'high'):
+            bad.append('bloom.downsample must be "low" or "high"')
         if 'threshold' in b and not num(b['threshold']):
             bad.append('bloom.threshold must be a finite number')
         if 'intensityKeys' in b:
@@ -224,6 +341,7 @@ def hdr_sidecar(path, fallback):
 
 
 def main():
+    global _undo
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--project', required=True, type=Path)
     p.add_argument('--spec', required=True, type=Path)
@@ -309,6 +427,12 @@ def main():
             if not m or tuple(int(x) for x in m.group(1).split('.')) < (20261108, 1):
                 print('  WARNING: runtime %s of %s plays only the sidecar\'s first grade; gradeB + gradeKeys need 20261108.1 or later'
                       % (m.group(1) if m else 'unknown', project))
+        if side.get('bloom', {}).get('downsample') == 'high':
+            # runtimes before 20261203.2 ignore the key and threshold raw pixels: a look difference, not a failure
+            m = re.search(r'RPG_REACTOR_RUNTIME_REVISION = "([0-9.]+)"', (project / 'js/reactor_main.js').read_text(encoding='utf-8')) if (project / 'js/reactor_main.js').is_file() else None
+            if not m or tuple(int(x) for x in m.group(1).split('.')) < (20261203, 2):
+                print('  WARNING: runtime %s of %s ignores bloom.downsample "high" (thin bright light blooms wider than in the game); '
+                      'it needs 20261203.2 or later' % (m.group(1) if m else 'unknown', project))
         print('0. HDR sidecar %s (fallback %s)' % (side_src.name, fb))
     elif Path(dest).name.lower().endswith('-hdr'):
         fail('%s is an -hdr effect but %s is missing: the engine fails it closed without its sidecar (pass --hdr FILE)'
@@ -325,42 +449,92 @@ def main():
         shutil.rmtree(work)
     work.mkdir(parents=True)
 
+    staged = work / (leaf + '.efkefc')
     print('1. staging build')
-    print('  ' + build(a.tool, spec, work / (leaf + '.efkefc'))[:110])
+    print('  ' + build(a.tool, spec, staged)[:110])
     print('2. lint --strict')
-    lint_args = ['dotnet', a.tool, 'lint', work / (leaf + '.efkefc'), '--strict']
-    if a.catalogue.exists():
-        lint_args += ['--catalogue', a.catalogue]
-    r = run(lint_args)
-    summary = [l for l in r.stdout.splitlines() if l.startswith('LINT')]
-    print('  ' + (summary[-1] if summary else r.stdout.strip()[-200:]))
-    if r.returncode != 0:
-        fail('lint exit %d\n%s' % (r.returncode, r.stdout[-1500:]))
-    print('2b. material traps (tools/hlslcheck/traps.py)')
-    mats = sorted(work.rglob('*.efkmat'))
-    r = run([sys.executable, ROOT / 'tools/hlslcheck/traps.py'] + mats) if mats else None
-    print('  ' + ((r.stdout.strip().splitlines() or [''])[-1] if r else 'no file materials'))
-    if r is not None and r.returncode != 0:
-        fail('a material has a known trap (it compiles but draws wrong in the game):\n%s' % r.stdout[-1500:])
+    check_staged(a, staged)
 
+    # 2c. The resource copier never overwrites a different file of the same name; it saves this build's under a hash
+    # suffix. Right when another effect in the folder reads that file (variants sharing one folder, AGENTS.md); a
+    # stale copy when none does (2026-12-06: a Unity builder round into its effect's shared Edited/ folder failed
+    # VERIFY on the rename and left 36 files in the project).
+    dest_dir = target.parent
+    rels = staged_files(work, staged)
+    clash = [r for r in rels if (dest_dir / r).is_file() and (dest_dir / r).read_bytes() != (work / r).read_bytes()]
+    print('2c. resources against %s' % dest_dir)
+    users = {r: readers(dest_dir, r, target.resolve()) for r in clash}
+    stale = [r for r in clash if not users[r]]
+    if stale:
+        fail('a different %s is already in the project and no other effect in %s reads it: a stale copy (from an '
+             'earlier install of this effect?). Delete it, or give the new file its own name, and rerun; nothing was '
+             'installed.\n%s' % (Path(stale[0]).name, dest_dir, '\n'.join('  %s' % (dest_dir / r) for r in stale)))
+    allowed = set()
+    if clash:
+        mirror = work / 'shared-folder'
+        seeds = {}
+        for r in clash:
+            print('  %s differs from the one %s read%s: the copier saves this build\'s under a hash suffix'
+                  % (r, ', '.join(users[r]), 's' if len(users[r]) == 1 else ''))
+            for f in [dest_dir / r] + renamed_siblings(dest_dir / r):
+                rel = f.relative_to(dest_dir).as_posix()
+                if rel not in seeds:
+                    (mirror / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, mirror / rel)
+                    seeds[rel] = f.read_bytes()
+        # staged again beside copies of those files, so the staged build makes the copier's exact choices
+        staged = mirror / (leaf + '.efkefc')
+        print('  staged again as the shared folder saves it (edit --shared-folder)')
+        print('  ' + build(a.tool, spec, staged, shared=True)[:110])
+        for rel, data in seeds.items():
+            if (mirror / rel).read_bytes() != data:
+                who = readers(dest_dir, rel, target.resolve())
+                if who:
+                    fail('this build would rewrite %s, which %s read%s: the copier names a renamed copy after its source '
+                         'path, so a changed resource rebuilt from the same path lands on the earlier copy. Give the '
+                         'resource a new name or path, or install into another folder; nothing was installed.'
+                         % (dest_dir / rel, ', '.join(who), 's' if len(who) == 1 else ''))
+                allowed.add(dest_dir / rel)
+                print('  %s is rewritten (no other effect reads it)' % rel)
+        print('2. lint --strict (the shared-folder build)')
+        check_staged(a, staged)
+        rels = staged_files(mirror, staged)
+    new = [r for r in rels if not (dest_dir / r).exists()]
+    print('  %d resource file(s): %d new, %d already in the project' % (len(rels), len(new), len(rels) - len(new)))
+
+    # 3 and 4 as one: a failure from here on leaves the project as it was (ProjectWrite)
     print('3. install into ' + str(target))
-    print('  ' + build(a.tool, spec, target)[:110])
-    if target.read_bytes() != (work / (leaf + '.efkefc')).read_bytes():
-        fail('installed file differs from the staged build')
-    print('  identical to the staged build')
-    if side is not None:
-        side_dst.write_text(json.dumps(side, indent=2) + '\n', encoding='utf-8')
-        print('  HDR sidecar written: ' + str(side_dst))
+    write = ProjectWrite([target, side_dst] + [dest_dir / r for r in rels], work / 'backup')
+    write.begin()
+    _undo = write.undo
+    try:
+        print('  ' + build(a.tool, spec, target, shared=bool(clash))[:110])
+        if target.read_bytes() != staged.read_bytes():
+            fail('installed file differs from the staged build')
+        print('  identical to the staged build')
+        touched = write.changed(allowed | {target, side_dst})
+        if touched:
+            fail('the build changed files that were already in the project:\n%s' % '\n'.join('  %s' % p for p in touched))
+        if side is not None:
+            side_dst.write_text(json.dumps(side, indent=2) + '\n', encoding='utf-8')
+            print('  HDR sidecar written: ' + str(side_dst))
 
-    if a.no_animation:
-        print('INSTALL OK: %s (no animation; Animations.json unchanged)' % dest)
-        return
-    print('4. animation')
-    offsets = {k: v for k, v in (('offsetX', a.offset_x), ('offsetY', a.offset_y), ('scale', a.scale),
-                                 ('alignBottom', None if a.align_bottom is None else a.align_bottom == 'true'))
-               if v is not None} or None
-    anim_id = (repoint_animation(anim_path, a.id, dest, a.display_type, offsets) if a.id is not None
-               else add_animation(anim_path, dest, a.name, a.replace, a.display_type, offsets))
+        if a.no_animation:
+            _undo = None
+            print('INSTALL OK: %s (no animation; Animations.json unchanged)' % dest)
+            return
+        print('4. animation')
+        offsets = {k: v for k, v in (('offsetX', a.offset_x), ('offsetY', a.offset_y), ('scale', a.scale),
+                                     ('alignBottom', None if a.align_bottom is None else a.align_bottom == 'true'))
+                   if v is not None} or None
+        anim_id = (repoint_animation(anim_path, a.id, dest, a.display_type, offsets) if a.id is not None
+                   else add_animation(anim_path, dest, a.name, a.replace, a.display_type, offsets))
+        _undo = None
+    except BaseException:
+        if _undo is not None:      # not a fail(): an exception or an interrupt
+            undo, _undo = _undo, None
+            print('INSTALL STOPPED: ' + undo(), flush=True)
+        raise
 
     if a.ingame:
         print('5. in-game run')

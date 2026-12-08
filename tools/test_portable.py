@@ -216,6 +216,52 @@ def test_hlslcheck_unavailable(work):
           (r.returncode, r.stdout[-300:], r.stderr[-300:]))
 
 
+def _long_paths_off():
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\FileSystem')
+        return winreg.QueryValueEx(k, 'LongPathsEnabled')[0] == 0
+    except OSError:
+        return True
+
+
+def test_long_path(work):
+    """portpath.long_path: a path of 260 characters or more opens and tests as a file on Windows without long paths
+    (effectjob's HLSL step said 'not on disk' for a UE 5.6 study effect's aura companion, 2026-12-01); shorter paths and every
+    path off Windows come back unchanged."""
+    short = work / 'short.efkmat'
+    check('long_path: a short path comes back unchanged, same type',
+          portpath.long_path(short) == short and portpath.long_path(str(short)) == str(short)
+          and portpath.long_path(None) is None)
+    if os.name != 'nt':
+        deep = '/x/' + 'a' * 300
+        check('long_path: unchanged off Windows', portpath.long_path(deep) == deep)
+        return
+    sys.path.insert(0, str(ROOT / 'tools' / 'hlslcheck'))
+    import test_hlslcheck                                    # its efkmat() writes a minimal material
+    root = work / 'long'
+    folder = root / ('d' * max(1, 262 - len(str(root)) - len('/x.efkmat')))
+    mat = folder / 'x.efkmat'
+    lp = portpath.long_path(mat)
+    check('long_path: a path past 260 gets the extended-length form, same type',
+          isinstance(lp, Path) and str(lp).startswith('\\\\?\\') and len(str(mat)) >= 260
+          and isinstance(portpath.long_path(str(mat)), str) and portpath.long_path(lp) == lp, (len(str(mat)), lp))
+    portpath.long_path(folder).mkdir(parents=True)
+    lp.write_bytes(test_hlslcheck.efkmat('$F4$ c = $TEX_P0$uv1$TEX_S0$;\n$F3$ emissive = c.xyz * Tint.xyz;\n'
+                                         '$F1$ opacity = c.w * vcolor.w;\n'))
+    if _long_paths_off():
+        check('long_path: the plain path is no file to Python (long paths off), the long form is',
+              not mat.is_file() and lp.is_file(), (mat.is_file(), lp.is_file()))
+    else:
+        not_here('long_path: plain path unreadable', 'long paths are enabled on this machine')
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/hlslcheck/hlslcheck.py'), str(lp)],
+                       capture_output=True, text=True)
+    check('long_path: hlslcheck reads and compiles a material given in the long form',
+          r.returncode == 0 and 'HLSLCHECK: 1 material(s), 0 failed' in r.stdout, (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+    shutil.rmtree(portpath.long_path(root) if len(str(root)) >= portpath.LONG_PATH_FROM else
+                  Path(portpath._LONG + os.path.abspath(str(root))))
+
+
 def test_trace(work):
     """tools/testdata/trace/sitecustomize.py records what a traced process reads, checks, copies and hands to dotnet."""
     ext = work / 'external'
@@ -336,6 +382,7 @@ def main():
     test_native()
     test_for_subprocess()
     test_find(work)
+    test_long_path(work)
     test_wincache(work)
     test_hlslcheck_unavailable(work)
     test_trace(work)

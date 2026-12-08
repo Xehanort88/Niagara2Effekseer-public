@@ -48,6 +48,14 @@ namespace Niagara2Efk
 					Console.Error.WriteLine("  Command: " + string.Join(" ", args));
 					return 3;
 				}
+				// The other known cause: an effect named on the command line that holds only the runtime's chunks.
+				foreach (string arg in args)
+				{
+					if (!arg.EndsWith(".efkefc", StringComparison.OrdinalIgnoreCase) || !File.Exists(arg) || !EfkChunks.LacksEditorData(arg)) continue;
+					Console.Error.WriteLine("Niagara2Efk: " + Path.GetFullPath(arg) + ": " + EfkChunks.NoEditorData + ".");
+					Console.Error.WriteLine("  Command: " + string.Join(" ", args));
+					return 3;
+				}
 				Console.Error.WriteLine("Niagara2Efk: unexpected error: " + e);
 				Console.Error.WriteLine("  Command: " + string.Join(" ", args));
 				return 3;
@@ -130,10 +138,23 @@ namespace Niagara2Efk
 
 			if (command == "edit")
 			{
-				// edit <edit-spec.json> <out.efkefc>
+				// edit <edit-spec.json> <out.efkefc> [--shared-folder]
+				//
+				// --shared-folder: the output folder's resources are shared with other
+				// effects (tools/install/install.py passes it). A same-named different
+				// resource already there is theirs, so the copier saves this one under a
+				// hash suffix, and the read-back accepts that copy when it holds exactly
+				// the asked file's bytes. Without it that rename fails VERIFY: in a
+				// build's own folder it means a stale copy.
 				if (args.Length < 3)
 				{
-					Console.Error.WriteLine("edit: <edit-spec.json> <out.efkefc>");
+					Console.Error.WriteLine("edit: <edit-spec.json> <out.efkefc> [--shared-folder]");
+					return 2;
+				}
+				var editExtra = args.Skip(3).Where(x => x != "--shared-folder").ToList();
+				if (editExtra.Count > 0)
+				{
+					Console.Error.WriteLine("edit: unknown option " + editExtra[0] + " (edit <edit-spec.json> <out.efkefc> [--shared-folder])");
 					return 2;
 				}
 				string editOut = Path.GetFullPath(args[2]);
@@ -141,7 +162,7 @@ namespace Niagara2Efk
 				// The log goes beside the SPEC, not the output: an edit built straight into a
 				// game project's effects folder used to leave this log there every time.
 				Effekseer.Utils.Logger.LogPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[1])), "niagara2efk-edit.log");
-				return Assembler.RunEdit(Path.GetFullPath(args[1]), editOut);
+				return Assembler.RunEdit(Path.GetFullPath(args[1]), editOut, args.Skip(3).Contains("--shared-folder"));
 			}
 
 			if (command == "dump")

@@ -19,8 +19,18 @@
 //   --map prefix=dir       serve effects/<prefix>... from <dir> instead
 //   --sub name=file        serve every effects/.../<name> from <file>
 //   --override /url=file   serve any URL path from <file> (e.g. /js/reactor_plugins.js)
+//                          an override the page never asks for fails the job; from Git Bash set
+//                          MSYS_NO_PATHCONV=1 or the "/url" key arrives rewritten as a Windows path (exit 2)
 //   --prepare "<js>"       run in the page after the new game is set up and
 //                          before the battle scene is created (runtime only)
+//   --backdrop <image>     serve <image> in memory at /img/pictures/N2E_BG.png
+//                          and draw it full-screen behind the battle (under
+//                          _battleField, scaled from its own size to
+//                          Graphics.width x Graphics.height). Fails the job if
+//                          the picture is never served (unusedOverrides)
+//   --backdrop-clean       (no value) hide battlers (Sprite_Battler) and the
+//                          battle window layer (_windowLayer), e.g. for clean
+//                          coordinate-grid or refraction measurements
 //   --preload-id           (no value) add the tested id to the preload plugin's
 //                          extraIds before the battle scene is created, so the
 //                          cold play is the cast a player sees with
@@ -61,10 +71,11 @@
 //                          240, 260 for a default time-mode job
 //
 // Jobs file: [{ "tag": "...", "id": 317, "mode": "time", "map": {}, "sub": {},
-//              "override": {}, "prepare": "...", "preloadId": false, "overlay": false, "hdrFloat": false, "seed": 11, "warmup": 1, "troop": 1, "step": 1, "shots": 0,
+//              "override": {}, "prepare": "...", "backdrop": "...", "backdropClean": false,
+//              "preloadId": false, "overlay": false, "hdrFloat": false, "seed": 11, "warmup": 1, "troop": 1, "step": 1, "shots": 0,
 //              "maxFrames": 3000, "captureSeconds": 120, "timeout": 240 }]
 // Output: <out>/results.jsonl (one line per job) and <out>/<tag>/ for captures.
-// A capture job first deletes the frame files (f###.rgba, lf###.f32, shot-f###.jpg) an
+// A capture job first deletes the frame files (f###.rgba, lf###.f32, shot-f###.jpg, lightsum.npz) an
 // earlier run with the same tag left in <out>/<tag>/, so a shorter rerun cannot
 // leave stale frames behind; the result records how many (clearedStaleFrames).
 // Each results line carries status ok|warn|fail with its failures and warnings
@@ -78,7 +89,7 @@ const { verdict } = require('./verdict');
 
 const argv = process.argv.slice(2);
 const opts = { multi: { map: [], sub: [], override: [] } };
-const FLAGS = ['preload-id', 'headed', 'overlay', 'hdr-float'];
+const FLAGS = ['preload-id', 'headed', 'overlay', 'hdr-float', 'backdrop-clean'];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) throw new Error('unexpected argument ' + a);
@@ -104,16 +115,60 @@ const gpuFlags = process.platform === 'win32' ? ['--use-angle=d3d11']
 if (!fs.existsSync(path.join(ROOT, 'index.html'))) { console.error('no index.html in ' + ROOT); process.exit(2); }
 if (!fs.existsSync(chromePath)) { console.error('Chrome not found: ' + chromePath); process.exit(2); }
 
+const BACKDROP_URL = '/img/pictures/N2E_BG.png';
+function backdropPrepare(hasBackdrop, clean) {
+  const parts = [];
+  if (hasBackdrop) {
+    parts.push('var f=Spriteset_Battle.prototype.createLowerLayer;Spriteset_Battle.prototype.createLowerLayer=function(){f.call(this);var bm=ImageManager.loadPicture("N2E_BG");var s=new Sprite(bm);bm.addLoadListener(function(){if(bm.width>0&&bm.height>0){s.scale.x=Graphics.width/bm.width;s.scale.y=Graphics.height/bm.height;}});var b=this._baseSprite;b.addChildAt(s,Math.max(0,b.children.indexOf(this._battleField)));};');
+  }
+  if (clean) {
+    parts.push('var u=Sprite_Battler.prototype.update;Sprite_Battler.prototype.update=function(){u.call(this);this.visible=false;};var su=Scene_Battle.prototype.update;Scene_Battle.prototype.update=function(){su.call(this);if(this._windowLayer)this._windowLayer.visible=false;};');
+  }
+  return parts.length ? '(function(){' + parts.join('') + '})();' : '';
+}
 const pairs = (list) => Object.fromEntries(list.map((s) => { const i = s.indexOf('='); return [s.slice(0, i), path.resolve(s.slice(i + 1))]; }));
 const cliShared = {
   mode: opts.mode || 'time', step: opts.step ? +opts.step : undefined, shots: opts.shots ? +opts.shots : undefined,
   warmup: opts.warmup !== undefined ? +opts.warmup : undefined, troop: opts.troop ? +opts.troop : undefined,
   seed: opts.seed !== undefined ? +opts.seed : undefined,
-  prepare: opts.prepare, preloadId: !!opts['preload-id'], overlay: !!opts.overlay, hdrFloat: !!opts['hdr-float'], map: pairs(opts.multi.map), sub: pairs(opts.multi.sub), override: pairs(opts.multi.override),
+  prepare: opts.prepare,
+  backdrop: opts.backdrop ? path.resolve(opts.backdrop) : undefined,
+  backdropClean: !!opts['backdrop-clean'],
+  preloadId: !!opts['preload-id'], overlay: !!opts.overlay, hdrFloat: !!opts['hdr-float'], map: pairs(opts.multi.map), sub: pairs(opts.multi.sub), override: pairs(opts.multi.override),
   maxFrames: opts['max-frames'] ? +opts['max-frames'] : undefined,
   captureSeconds: opts['capture-seconds'] ? +opts['capture-seconds'] : undefined,
   timeout: opts.timeout ? +opts.timeout : undefined,
 };
+// An override key is the URL path the page asks for. From Git Bash an argument that starts with "/" arrives rewritten
+// ("/js/x.js" -> "C:/Program Files/Git/js/x.js"): such a key never matches, and the project's own file is served without
+// a word (2026-12-03, out/edits/ingame-override-guard-20261203).
+function validateAndNormalizeJob(j) {
+  if (j.override) {
+    const norm = {};
+    for (const [key, rawFile] of Object.entries(j.override)) {
+      if (!key.startsWith('/') || /^[A-Za-z]:|:/.test(key)) {
+        console.error(`--override key "${key}" is not a URL path (it must start with "/")` + (/^[A-Za-z]:/.test(key) ? '; Git Bash rewrote it: run with MSYS_NO_PATHCONV=1' : ''));
+        process.exit(2);
+      }
+      const file = path.resolve(rawFile);
+      if (!fs.existsSync(file)) { console.error(`--override ${key}: file not found: ${file}`); process.exit(2); }
+      norm[key] = file;
+    }
+    j.override = norm;
+  }
+  if (j.backdrop) {
+    const bg = path.resolve(j.backdrop);
+    if (!fs.existsSync(bg) || !fs.statSync(bg).isFile()) { console.error(`--backdrop: file not found: ${bg}`); process.exit(2); }
+    if (j.override && j.override[BACKDROP_URL]) { console.error(`--backdrop conflicts with --override ${BACKDROP_URL}`); process.exit(2); }
+    j.backdrop = bg;
+    j.override = { ...(j.override || {}), [BACKDROP_URL]: bg };
+  }
+  if (j.backdrop || j.backdropClean) {
+    const bgJs = backdropPrepare(!!j.backdrop, !!j.backdropClean);
+    j.prepare = [j.prepare, bgJs].filter(Boolean).join(' ');
+  }
+}
+validateAndNormalizeJob({ ...cliShared });
 if (cliShared.seed !== undefined && !Number.isInteger(cliShared.seed)) { console.error('--seed must be an integer'); process.exit(2); }
 for (const k of ['maxFrames', 'captureSeconds', 'timeout']) {
   if (cliShared[k] !== undefined && !(cliShared[k] > 0)) { console.error(`--${k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())} must be a positive number`); process.exit(2); }
@@ -127,19 +182,22 @@ else {
   for (let k = 0; k < repeat; k++) for (const id of ids) jobs.push({ tag: `${cliShared.mode}-${id}` + (cliShared.preloadId ? '-pre' : '') + (cliShared.overlay ? '-ovl' : '') + (cliShared.seed !== undefined ? `-seed${cliShared.seed}` : '') + (repeat > 1 ? `-${k}` : ''), id });
   jobs = jobs.map((j) => ({ ...cliShared, ...j }));
 }
-jobs.forEach((j, n) => { if (!j.tag) j.tag = `job${n}-${j.id}`; if (!j.mode) j.mode = 'time'; });
+jobs.forEach((j, n) => { if (!j.tag) j.tag = `job${n}-${j.id}`; if (!j.mode) j.mode = 'time'; validateAndNormalizeJob(j); });
 // The job's own limit decides when it is cut off; the default leaves room for it.
 // Time mode: two plays, each up to 3000 game frames of loading plus --max-frames
 // of play at 60 fps; capture: 60 s of loading plus --capture-seconds; plus start-up.
 const jobTimeout = (j) => j.timeout || Math.max(240, Math.ceil(j.mode === 'capture' ? (j.captureSeconds || 120) + 150 : 2 * (3000 + (j.maxFrames || 3000)) / 60 + 60));
-const FRAME_FILE = /^(f\d+\.rgba|lf\d+\.f32|shot-f\d+\.jpg)$/;
+// lightsum.npz: ot2measure ours' reduction of the lf frames, which stands for them once they are deleted
+const FRAME_FILE = /^(f\d+\.rgba|lf\d+\.f32|shot-f\d+\.jpg|lightsum\.npz)$/;
 fs.mkdirSync(OUT, { recursive: true });
 
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.wasm': 'application/wasm', '.css': 'text/css', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.wasm': 'application/wasm', '.css': 'text/css', '.ogg': 'audio/ogg', '.m4a': 'audio/mp4', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.otf': 'font/otf' };
 let job = null, pending = null;
 const served = [];
 // effect resources the page asked for and the server did not have (verdict fails the job: a layer drew without them)
 const missing = [];
+// override keys the page asked for (a key never asked for fails the job: the run played the project's own file)
+const overridden = new Set();
 const RESOURCE = /\.(efkefc|efkmat|efkmodel|png|jpe?g|dds|tga)$/i;
 
 function resolveFile(u) {
@@ -176,6 +234,7 @@ const server = http.createServer((req, res) => {
   if (!f) { res.writeHead(403); return res.end(); }
   fs.readFile(f, (err, data) => {
     if (err) { if (u.startsWith('/effects/') && RESOURCE.test(u)) missing.push(u); res.writeHead(404); return res.end(); }
+    if (job.override && job.override[u]) overridden.add(u);
     if (u.startsWith('/effects/')) served.push(u);
     if (u === '/' || u === '/index.html') data = Buffer.from(data.toString().replace('</body>', '<script src="/__ingame.js"></script></body>'));
     res.writeHead(200, { 'Content-Type': MIME[path.extname(f).toLowerCase()] || 'application/octet-stream', 'Cache-Control': 'no-store' });
@@ -184,7 +243,7 @@ const server = http.createServer((req, res) => {
 });
 
 async function runOne(j) {
-  job = j; served.length = 0; missing.length = 0;
+  job = j; served.length = 0; missing.length = 0; overridden.clear();
   let cleared = 0;
   const capDir = path.join(OUT, j.tag);
   if (j.mode === 'capture' && fs.existsSync(capDir)) {
@@ -202,7 +261,9 @@ async function runOne(j) {
   clearTimeout(timer); pending = null;
   await new Promise((r) => { chrome.once('exit', r); try { chrome.kill(); } catch (e) { r(); } setTimeout(r, 5000); });
   try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}
-  return { tag: j.tag, ...result, ...(opts.headed ? {headed: true} : {}), servedEffectFiles: served.slice(), missingEffectFiles: [...new Set(missing)], ...(cleared ? { clearedStaleFrames: cleared } : {}) };
+  return { tag: j.tag, ...result, ...(opts.headed ? {headed: true} : {}), ...(j.backdrop ? { backdrop: j.backdrop } : {}), ...(j.backdropClean ? { backdropClean: true } : {}), servedEffectFiles: served.slice(), missingEffectFiles: [...new Set(missing)],
+    ...(j.override && Object.keys(j.override).length ? { servedOverrides: [...overridden], unusedOverrides: Object.keys(j.override).filter((k) => !overridden.has(k)) } : {}),
+    ...(cleared ? { clearedStaleFrames: cleared } : {}) };
 }
 
 server.on('error', (e) => { console.error(e.code === 'EADDRINUSE' ? `port ${port} is busy: pick another with --port` : e); process.exit(2); });

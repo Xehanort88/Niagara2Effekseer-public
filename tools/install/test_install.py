@@ -137,10 +137,68 @@ def main():
             r.stdout + r.stderr + r2.stdout + r2.stderr + r3.stdout + r3.stderr)
     passed += 1; print('PASS --align-bottom true / false sets Align Bottom on that animation only, kept when omitted')
 
+    def tree():
+        return {p.relative_to(project).as_posix(): p.read_bytes() for p in sorted(project.rglob('*')) if p.is_file()}
+
     png(src / 'tex/Glow.png', 64)          # regenerated under the same name: the project's copy is now stale
+    before_tree = tree()
     out = install('--replace', code=1)
-    require('a different Glow.png was already beside the output' in out, out)
-    passed += 1; print('PASS stale same-named texture in the project caught')
+    # until 2026-12-06 this failed VERIFY at step 3, after T.efkefc was overwritten and Glow_<hash>.png left beside it
+    require('a different Glow.png is already in the project and no other effect in' in out and 'nothing was installed' in out
+            and tree() == before_tree, out)
+    passed += 1; print('PASS stale same-named texture in the project caught before anything is written')
+
+    # 2026-12-06: a same-named different texture that another effect in the folder reads is that effect's, so the
+    # copier's hash-suffixed copy is right (variants sharing one folder): staged again with edit --shared-folder
+    tdir = project / 'effects/Edited/Test'
+
+    def put_test(name, spec_path, *extra, code=0):
+        r = subprocess.run([sys.executable, str(ROOT / 'tools/install/install.py'), '--project', str(project), '--spec',
+                            str(spec_path), '--dest', 'Edited/Test/' + name, '--tool', str(a.tool), '--work',
+                            str(work / 'stage-shared'), *extra], capture_output=True, text=True)
+        require(r.returncode == code, 'exit %d, expected %d:\n%s%s' % (r.returncode, code, r.stdout, r.stderr))
+        return r.stdout
+
+    t_before, glow_before = (tdir / 'T.efkefc').read_bytes(), (tdir / 'Texture/Glow.png').read_bytes()
+    uspec = src / 'U.edit.json'
+    uspec.write_text(spec.read_text())
+    out = put_test('U', uspec, '--name', 'Test U')
+    renamed = sorted(p.name for p in (tdir / 'Texture').iterdir() if p.name.startswith('Glow_'))
+    require(len(renamed) == 1 and (tdir / 'Texture' / renamed[0]).read_bytes() == (src / 'tex/Glow.png').read_bytes()
+            and (tdir / 'Texture/Glow.png').read_bytes() == glow_before and (tdir / 'T.efkefc').read_bytes() == t_before
+            and 'Texture/Glow.png differs from the one T.efkefc reads' in out and 'SHARED: a different Glow.png' in out
+            and 'INSTALL OK: Edited/Test/U as animation' in out, out)
+    passed += 1; print('PASS a texture another effect in the folder reads is kept; this one installs hash-suffixed')
+
+    png(src / 'tex/Glow.png', 32)          # rebuilt from the same path: the copier picks U's renamed name again
+    vspec = src / 'V.edit.json'
+    vspec.write_text(spec.read_text())
+    before_tree = tree()
+    out = put_test('V', vspec, '--name', 'Test V', code=1)
+    require('this build would rewrite' in out and renamed[0] in out and 'U.efkefc' in out and 'nothing was installed' in out
+            and tree() == before_tree, out)
+    passed += 1; print('PASS a build that would rewrite another effect\'s renamed copy is refused, project unchanged')
+
+    out = put_test('U', uspec, '--replace', '--name', 'Test U')
+    require((tdir / 'Texture' / renamed[0]).read_bytes() == (src / 'tex/Glow.png').read_bytes()
+            and 'is rewritten (no other effect reads it)' in out and (tdir / 'Texture/Glow.png').read_bytes() == glow_before
+            and (tdir / 'T.efkefc').read_bytes() == t_before and 'INSTALL OK' in out, out)
+    passed += 1; print('PASS --replace may rewrite a renamed copy only the replaced effect reads')
+
+    # a failure after the effect reached the project (here step 5: --id names no animation) takes back what this run
+    # wrote: new files removed, overwritten ones restored (until 2026-12-06 they stayed)
+    png(src / 'tex/Extra.png', 200)
+    wspec = src / 'W.edit.json'
+    wspec.write_text(json.dumps({'source': 'blank.efkefc', 'edits': [{'node': '0', 'set': {
+        'RendererCommonValues/ColorTexture': 'tex/Extra.png'}}]}))
+    before_tree = tree()
+    out = put_test('W', wspec, '--id', '999', code=1)
+    require('animation 999 does not exist' in out and 'nothing of this install is left in the project: 2 new file(s) removed, '
+            '0 restored' in out and tree() == before_tree, out)
+    png(src / 'tex/Glow.png', 16)
+    out = put_test('U', uspec, '--replace', '--id', '999', code=1)
+    require('animation 999 does not exist' in out and '0 new file(s) removed, 1 restored' in out and tree() == before_tree, out)
+    passed += 1; print('PASS a failure after step 3 removes the new files and restores the overwritten ones')
     before = (project / 'data/Animations.json').read_bytes()
     gone = src / 'G.edit.json'
     gone.write_text(json.dumps({'source': 'deleted-intermediate.efkefc', 'edits': [
@@ -235,6 +293,23 @@ def main():
     side.write_text(json.dumps(good))
     put('Edited/HDR/T-hdr', hspec, '--replace')
     passed += 1; print('PASS bloom.intensityKeys are checked, and refused on a runtime older than 20261031.2')
+
+    side.write_text(json.dumps(dict(good, bloom=dict(good['bloom'], downsample='medium'))))
+    out = put('Edited/HDR/T-hdr', hspec, '--replace', code=2)
+    require('bloom.downsample must be "low" or "high"' in out, out)
+    high = dict(good, bloom=dict(good['bloom'], downsample='high'))
+    side.write_text(json.dumps(high))
+    (project / 'js/reactor_main.js').write_text('globalThis.RPG_REACTOR_RUNTIME_REVISION = "20261203.1";\n')
+    out = put('Edited/HDR/T-hdr', hspec, '--replace')
+    require('WARNING: runtime 20261203.1' in out and 'ignores bloom.downsample' in out, out)
+    (project / 'js/reactor_main.js').write_text('globalThis.RPG_REACTOR_RUNTIME_REVISION = "20261203.2";\n')
+    out = put('Edited/HDR/T-hdr', hspec, '--replace')
+    require('ignores bloom.downsample' not in out
+            and json.loads((hdr_dir / 'T-hdr.hdr.json').read_text(encoding='utf-8')) == high, out)
+    (project / 'js/reactor_main.js').unlink()
+    side.write_text(json.dumps(good))
+    put('Edited/HDR/T-hdr', hspec, '--replace')
+    passed += 1; print('PASS bloom.downsample is "low" or "high"; "high" warns on a runtime older than 20261203.2')
 
     out = put('Edited/HDR/T-hdr', hspec, '--replace', '--hdr-fallback', 'T-hdr', code=2)
     require('names this effect itself' in out, out)

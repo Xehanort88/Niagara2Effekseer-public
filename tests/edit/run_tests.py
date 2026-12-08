@@ -51,6 +51,34 @@ def failure(label, error):
     print(f"FAIL {label}: {' '.join(str(error).split())}", flush=True)
 
 
+def user_path():
+    """The user PATH as stored in the registry (HKCU\\Environment), or None where there is none (not Windows)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return winreg.QueryValueEx(key, "Path")[0]
+    except OSError:
+        return ""
+
+
+def entries_under(path_value, folder):
+    """The entries of a ';'-separated user PATH value that lie in `folder`. The SDK's first run added
+    <DOTNET_CLI_HOME>\\.dotnet\\tools to the user PATH on every fresh --work: 38 dead entries by 2026-12-07."""
+    root = os.path.normcase(os.path.normpath(str(folder)))
+    found = []
+    for entry in (path_value or "").split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        p = os.path.normcase(os.path.normpath(entry))
+        if p == root or p.startswith(root + os.sep):
+            found.append(entry)
+    return found
+
+
 class Commands:
     def __init__(self, work, run):
         self.work = work
@@ -64,7 +92,9 @@ class Commands:
             path = work / folder
             path.mkdir(parents=True, exist_ok=True)
             self.env[name] = str(path)
-        self.env.update(DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1",
+        # DOTNET_SKIP_FIRST_TIME_EXPERIENCE does not stop the SDK's first run from adding
+        # <cli-home>\.dotnet\tools to the user PATH; DOTNET_ADD_GLOBAL_TOOLS_TO_PATH does.
+        self.env.update(DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1", DOTNET_ADD_GLOBAL_TOOLS_TO_PATH="false",
                         DOTNET_CLI_TELEMETRY_OPTOUT="1", PYTHONDONTWRITEBYTECODE="1")
         self.log = (run / "commands.jsonl").open("w", encoding="utf-8")
 
@@ -513,6 +543,33 @@ class Suite:
         contains(result.stderr, "a different glow.png was already beside the output, so this one was saved as glow_")
         contains(result.stderr, "delete it and rebuild")
 
+    def shared_folder_renamed(self):
+        # edit --shared-folder (2026-12-06; install.py passes it into a folder other effects share): a same-named
+        # different texture already there is another effect's, so this effect's copy is saved hash-suffixed and passes
+        # the read-back when it holds the asked file's bytes. Without the flag the same build stays the stale-copy
+        # failure above.
+        folder = self.directory / "shared"
+        first, second = self.directory / "shared-a" / "glow.png", self.directory / "shared-b" / "glow.png"
+        png(first, 0xff)
+        png(second, 0x40)
+        self.edit(self.spec({"node": "0", "set": {"RendererCommonValues/ColorTexture": str(first)}}), output=folder / "a.efkefc")
+        self.counter += 1
+        path = self.directory / f"spec-{self.counter:03}.edit.json"
+        path.write_text(json.dumps(self.spec({"node": "0", "set": {"RendererCommonValues/ColorTexture": str(second)}}),
+                                   indent=2) + "\n", encoding="utf-8")
+        result = self.tool("edit", path, folder / "b.efkefc", "--shared-folder")
+        contains(result.stdout, "VERIFY OK")
+        contains(result.stdout, "SHARED: a different glow.png is already beside the output (another effect's), "
+                                "so this effect's copy is saved as glow_")
+        renamed = [p for p in (folder / "Texture").iterdir() if p.name.lower().startswith("glow_")]
+        require(len(renamed) == 1 and renamed[0].read_bytes() == second.read_bytes(), f"renamed copies: {renamed}")
+        require((folder / "Texture" / "glow.png").read_bytes() == first.read_bytes(), "the other effect's glow.png changed")
+        contains(self.dump(folder / "b.efkefc"), renamed[0].name)
+        result = self.tool("edit", path, folder / "c.efkefc", code=1)
+        contains(result.stderr, "a different glow.png was already beside the output, so this one was saved as glow_")
+        result = self.tool("edit", path, folder / "d.efkefc", "--shared", code=2)
+        contains(result.stderr, "unknown option --shared")
+
     def spline_points_warning(self):
         # A Spline4 built from the defaults with a point left unset is almost always a
         # mistake (a lost Point4 folded a crystal into a bowl): the edit says so.
@@ -556,6 +613,34 @@ class Suite:
         contains(dump, "generated.png")
         self.line(dump, "CommonValues/Life", "60")
 
+    def same_folder_linked(self):
+        """An in-place edit whose output folder is spelled through a junction (a symlink off Windows): the source's
+        own resources are already there, and the copier leaves them (isolate's probe edits from a worktree, whose out/
+        is a junction, threw `File.Copy` onto itself, 2026-12-02 / 2026-12-04)."""
+        real = self.directory / "linked-real"
+        alias = self.directory / "linked-alias"
+        texture = real / "Texture" / "linked.png"
+        png(texture, 0x5a)
+        original = texture.read_bytes()
+        source = real / "sprite.efkefc"
+        self.tool("sprite", source, texture)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(real), str(alias))
+        else:
+            os.symlink(real, alias, target_is_directory=True)
+        try:
+            out = self.edit(self.spec({"node": "0", "set": {"CommonValues/Life": 61}}, source),
+                            output=alias / "edited-linked.efkefc")
+            require(texture.read_bytes() == original, "linked texture changed")
+            require(not any(p.name != "linked.png" for p in (real / "Texture").iterdir()),
+                    "the copier saved a second texture beside the same file")
+            dump = self.dump(out)
+            contains(dump, "linked.png")
+            self.line(dump, "CommonValues/Life", "61")
+        finally:
+            os.rmdir(alias) if os.name == "nt" else os.unlink(alias)
+
     def keys(self, timeline="Percent", points=None, sampling=None, code=0):
         settings = {"LocationValues/Type": "LocationFCurve", LOCATION + "/Timeline": timeline}
         if sampling is not None:
@@ -589,6 +674,25 @@ class Suite:
         result = self.edit(self.spec({"node": "0", "set": {"CommonValues/MaxGeneration": value}}), code=code)
         if not code:
             self.line(self.dump(result), "CommonValues/MaxGeneration", "inf" if value == "inf" else str(value))
+
+    def colour_space(self, case):
+        """A ColorWithRandom range with "space": "hsva" is saved in HSVA with its raw H, S, V ends and dumped as
+        hsva(...); "rgba" turns it back without converting; no "space" keeps the slot's space; any other refused."""
+        path = "DrawingValues/ColorAll/Random"
+        hsv = {"min": [20, 0, 107, 200], "max": [30, 92, 255, 255], "space": "hsva"}
+        if case == "refused":
+            result = self.edit(self.spec({"node": "0", "set": {path: dict(hsv, space="hsv")}}), code=1)
+            contains(result.stdout + result.stderr, '"space" must be "rgba" or "hsva"')
+            return
+        out = self.edit(self.spec({"node": "0", "set": {"DrawingValues/ColorAll/Type": "Random", path: hsv}}))
+        self.line(self.dump(out), path, "hsva([20..30], [0..92], [107..255], [200..255])")
+        if case == "keep":
+            out = self.edit(self.spec({"node": "0", "set": {path: {"min": [21, 0, 107, 200],
+                                                                      "max": [30, 92, 255, 255]}}}, out))
+            self.line(self.dump(out), path, "hsva([21..30], [0..92], [107..255], [200..255])")
+        elif case == "back":
+            out = self.edit(self.spec({"node": "0", "set": {path: dict(hsv, space="rgba")}}, out))
+            self.line(self.dump(out), path, "rgba([20..30], [0..92], [107..255], [200..255])")
 
     def dump_metadata(self):
         out = self.edit(self.spec({"node": "0", "set": {
@@ -702,6 +806,15 @@ class Suite:
         require(data["Runtime"] == expected_runtime, f"report runtime {data['Runtime']}, expected {expected_runtime}")
         contains(result.stdout, f"(runtime {expected_runtime})")
         curves = [c for c in data["Effects"][0]["Curves"] if c["CurvePath"] == CURVE]
+        # The saved report keeps a curve's keys only when it has a finding; the count is always there.
+        for c in data["Effects"][0]["Curves"]:
+            finding = c["OffGridKeys"] or c["PercentOutsideKeys"] or c["EvaluationError"]
+            require(c["KeyCount"] > 0, f"no KeyCount on {c['CurvePath']}")
+            if finding:
+                require(len(c.get("Keys") or []) == c["KeyCount"], f"a curve with a finding lost its keys: {c['CurvePath']}")
+            else:
+                require("Keys" not in c, f"a curve without a finding kept its keys: {c['CurvePath']}")
+        require(curves[0]["KeyCount"] == len(points), f"KeyCount {curves[0]['KeyCount']}, expected {len(points)}")
         if off_grid is not None:
             require(curves[0]["OffGridKeys"] == off_grid, f"off-grid keys {curves[0]['OffGridKeys']}, expected {off_grid}")
         if short_tail is not None:
@@ -739,6 +852,31 @@ class Suite:
                 f"report completeness fields: {data['TargetEffects']}, {data['UnreadableEffects']}, {data['Complete']}, {data['Strict']}")
         require(data["OursFindings"] == (1 if findings else 0), f"ours findings {data['OursFindings']}")
         require(good.is_file(), "readable fixture missing")
+
+    def runtime_only(self):
+        """An .efkefc with only the runtime's chunks (no EDIT): dump and lint say so on one line, no stack trace
+        (project audit 2026-11-29: four such files in ASSEMBLER TEST PROJECT/effects ended in NullReferenceException)."""
+        self.counter += 1
+        folder = self.directory / f"runtime-only-{self.counter:03}"
+        folder.mkdir()
+        data = self.base.read_bytes()
+        require(data[:4] == b"EFKE", "base fixture is not an EFKE file")
+        kept, i = [data[:8]], 8
+        while i + 8 <= len(data):
+            size = struct.unpack_from("<I", data, i + 4)[0]
+            if data[i:i + 4] != b"EDIT":
+                kept.append(data[i:i + 8 + size])
+            i += 8 + size
+        effect = folder / "runtime-only.efkefc"
+        effect.write_bytes(b"".join(kept))
+        require(b"EDIT" not in effect.read_bytes()[:8] and len(kept) >= 2, "fixture still has its EDIT chunk")
+        result = self.tool("dump", effect, code=3)
+        contains(result.stderr, str(effect) + ": no editor data (no EDIT chunk")
+        require("NullReferenceException" not in result.stderr and "   at " not in result.stderr,
+                f"stack trace for a runtime-only effect: {result.stderr[-1500:]}")
+        result = self.tool("lint", folder)
+        contains(result.stdout, "UNREADABLE effect: " + str(effect) + " -- no editor data (no EDIT chunk")
+        require("NullReferenceException" not in result.stdout, "lint still names the exception")
 
     def lint_empty(self, strict, code):
         self.counter += 1
@@ -826,6 +964,7 @@ class Suite:
         yield "blank_base_is_neutral", self.blank_base
         yield "add_from_blank_file_is_fresh", self.blank_fresh_copy
         yield "renamed_texture_explained", self.renamed_texture
+        yield "shared_folder_accepts_renamed_copy", self.shared_folder_renamed
         yield "spline4_unset_points_warned", self.spline_points_warning
         yield "edit_log_beside_spec", self.log_beside_spec
         for name, field in [("random_int", "CommonValues/Life"),
@@ -837,7 +976,12 @@ class Suite:
                     continue
                 yield name + "_" + suffix, lambda field=field, value=value: self.whole(field, value)
         yield "same_folder_resources", self.same_folder
+        yield "same_folder_through_link_resources", self.same_folder_linked
         yield "dump_curve_metadata", self.dump_metadata
+        yield "colour_range_space_hsva", lambda: self.colour_space("hsva")
+        yield "colour_range_space_keep", lambda: self.colour_space("keep")
+        yield "colour_range_space_back", lambda: self.colour_space("back")
+        yield "colour_range_space_refused", lambda: self.colour_space("refused")
         yield "keys_sampling_default", self.keys
         yield "keys_sampling_override", lambda: self.keys(sampling=4)
         yield "keys_percent_above_100_refused", lambda: self.keys(points=[[0, 1], [101, 2]], code=1)
@@ -880,6 +1024,7 @@ class Suite:
         yield "lint_unreadable_with_findings_exit_1", lambda: self.lint_incomplete(True, False, 1)
         yield "lint_unreadable_strict_exit_3", lambda: self.lint_incomplete(False, True, 3)
         yield "lint_unreadable_strict_beats_findings", lambda: self.lint_incomplete(True, True, 3)
+        yield "runtime_only_effect_named", self.runtime_only
         yield "lint_empty_folder_default_exit_0", lambda: self.lint_empty(False, 0)
         yield "lint_empty_folder_strict_exit_3", lambda: self.lint_empty(True, 3)
         yield "lint_strict_complete_exit_0", self.lint_strict_complete
@@ -905,10 +1050,24 @@ def main():
             "--work must be separate from repository source folders")
     work.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=work))
+    path_before = user_path()
     commands = Commands(work, run)
     passed = failed = 0
     suites = {}
     try:
+        try:
+            tools = os.path.join(str(work), "cli-home", ".dotnet", "tools")
+            if os.path.normcase("A") == "a":     # Windows: the registry entry may differ from --work in case
+                tools = tools.upper()
+            require(entries_under("C:\\Other\\bin;%USERPROFILE%\\.dotnet\\tools;" + tools + ";", work)
+                    == [tools], "a cli-home tools entry under --work was not found")
+            require(entries_under("C:\\Other\\bin;" + str(work) + "-other\\x", work) == [],
+                    "a sibling folder sharing --work's prefix was taken for --work")
+            print("PASS runner user_path_guard_selftest", flush=True)
+            passed += 1
+        except Exception as exc:
+            failure("runner user_path_guard_selftest", exc)
+            failed += 1
         for label, project in [("1.70e", "Niagara2Efk"), ("1.8", "Niagara2Efk1803")]:
             try:
                 dll = commands.build(label, project)
@@ -936,6 +1095,16 @@ def main():
                 passed += 1
             except Exception as exc:
                 failure("cross_build newer_fixture_exit_3", exc)
+                failed += 1
+        if path_before is not None:
+            try:
+                added = [e for e in entries_under(user_path(), work) if e not in entries_under(path_before, work)]
+                require(not added, "this run added to the user PATH (HKCU\\Environment): " + "; ".join(added)
+                        + "; remove it there, and keep DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false in Commands")
+                print("PASS runner user_path_untouched", flush=True)
+                passed += 1
+            except Exception as exc:
+                failure("runner user_path_untouched", exc)
                 failed += 1
     finally:
         commands.log.close()

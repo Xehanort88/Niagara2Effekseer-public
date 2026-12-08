@@ -551,22 +551,57 @@ class Summary(unittest.TestCase):
         self.assertEqual(len(dump['errors']), 1)
         self.assertNotIn('MonoBehaviour', [o['class'] for o in dump['objects']])
 
+    class FakeMesh:
+        path_id = 42
+
+        class assets_file:
+            name = 'CAB-fake'
+
+        def parse_as_object(self):
+            return self
+
+        def export(self):
+            return 'g Ring\nv -1 2 3\nv 1 2 3\nvn -1 0 0\nvn -1 0 0\n'
+
+    def export_with(self, folder, colours):
+        """Export FakeMesh with mesh_colours answering `colours` (an exception class: it raises)."""
+        saved = UD.mesh_colours
+
+        def fake(mesh):
+            if isinstance(colours, type):
+                raise colours('no vertex data')
+            return colours, 2
+        UD.mesh_colours = fake
+        try:
+            dumper = UD.Dumper(lambda *a: None, export_dir=fresh(folder), meshes=True)
+            rel = dumper._export(self.FakeMesh(), 'Mesh', 'Ring')
+            return (dumper.export_dir / rel).read_text(encoding='utf-8'), dumper.errors
+        finally:
+            UD.mesh_colours = saved
+
     def test_mesh_export_says_x_mirrored(self):
         # UnityPy's OBJ export negates x (positions and normals): the file's first line names it
-        d = fresh('meshexport')
-
-        class Mesh:
-            path_id = 42
-
-            def parse_as_object(self):
-                return self
-
-            def export(self):
-                return 'g Ring\nv -1 2 3\nvn -1 0 0\n'
-        rel = UD.Dumper(lambda *a: None, export_dir=d, meshes=True)._export(Mesh(), 'Mesh', 'Ring')
-        text = (d / rel).read_text(encoding='utf-8')
+        text, _ = self.export_with('meshexport', None)
         self.assertTrue(text.startswith('# unity_dump: UnityPy OBJ export, X negated'))
         self.assertIn('v -1 2 3', text)
+        self.assertTrue(text.endswith('# unity_dump vertex colours: none\n'))
+
+    def test_mesh_export_keeps_vertex_colours(self):
+        """Vertex colours follow the faces as `#vc` lines, 0..1 (UnityPy gives a UNorm8 channel as 0..255)."""
+        text, _ = self.export_with('meshexport-vc', [(255, 255, 255, 0), (255, 128, 255, 255)])
+        self.assertEqual([ln for ln in text.splitlines() if ln.startswith('#vc ')],
+                         ['#vc 1 1 1 0', '#vc 1 %.6g 1 1' % (128 / 255.0)])
+        self.assertEqual(UD.obj_colour_lines([(1.0, 0.5, 1.0, 0.25)], 1), '#vc 1 0.5 1 0.25\n')
+        self.assertIsNone(UD.obj_colour_lines([(1.0, 1.0, 1.0, 1.0)], 2))     # not one per vertex: unusable
+        self.assertIsNone(UD.obj_colour_lines(None, 2))
+
+    def test_mesh_export_colour_error_is_named(self):
+        text, errors = self.export_with('meshexport-err', ValueError)
+        self.assertIn('v -1 2 3', text)                                        # the OBJ is still written
+        self.assertNotIn('#vc', text)
+        self.assertNotIn('vertex colours: none', text)                         # unknown, not none
+        self.assertEqual(len(errors), 1)
+        self.assertIn('vertex colours of', errors[0])
 
 
 def make_unityfs(names, revision='2020.3.48f1', version=8, comp=0, at_end=False, data=b''):

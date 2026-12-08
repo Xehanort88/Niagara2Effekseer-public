@@ -22,6 +22,7 @@ import unityasset as U  # noqa: E402
 
 PATTERNS = ('*.prefab', '*.unitydump.json')
 PS_CLASSES = ('ParticleSystem', 'ParticleSystemRenderer')
+RENDERER_CLASSES = ('ParticleSystemRenderer', 'LineRenderer', 'TrailRenderer', 'MeshRenderer', 'SkinnedMeshRenderer')
 
 
 def find_inputs(paths):
@@ -84,7 +85,16 @@ def summarise(doc):
                     o = other_component(c)
                     o['path'] = path
                     others.append(o)
-            for ref in (renderer.data.get('m_Materials') or []) if renderer is not None else []:
+            # every renderer's materials: particle (and its trail material), line, trail and mesh renderers. Before
+            # 2026-12-06 only the particle renderer's m_Materials were listed, so a LineRenderer's material (a WotR ray
+            # spell's eight rays) and a particle trail's material were missing for a builder.
+            refs = []
+            for c in comps:
+                if c.cls in RENDERER_CLASSES:
+                    refs += list(c.data.get('m_Materials') or [])
+                    if c.data.get('m_TrailMaterial'):
+                        refs.append(c.data['m_TrailMaterial'])
+            for ref in refs:
                 m = doc.deref(ref)
                 if m is not None and m.cls == 'Material' and m.id not in materials:
                     materials[m.id] = U.material_summary(m)

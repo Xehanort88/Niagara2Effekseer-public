@@ -131,3 +131,21 @@ def decompress(program, raw, size):
         data = out.read_bytes() if out is not None else None
     _store(entry, {'data': None if data is None else base64.b64encode(data).decode('ascii')})
     return data
+
+
+def decompile(program, dxbc):
+    """3Dmigoto's cmd_Decompiler.exe -D on a DXBC container: (hlsl text or None, its output). The stored key is the
+    DXBC alone, so the first line's creation time is the first run's."""
+    entry = _entry('decompile', dxbc)
+    if not ON_WINDOWS:
+        r = _load(entry, '3Dmigoto cmd_Decompiler.exe')
+        return r['text'], r['messages']
+    with tempfile.TemporaryDirectory(prefix='decompile_') as tmp:
+        p = Path(tmp) / 'shader.dxbc'
+        p.write_bytes(dxbc)
+        run = subprocess.run([str(program), '-D', str(p)], cwd=tmp, capture_output=True, text=True, errors='replace')
+        out = p.with_suffix('.hlsl')
+        text = out.read_bytes().decode('latin1') if out.is_file() else None     # bytes as written, CRLF kept
+    messages = (run.stdout or '') + (run.stderr or '')
+    _store(entry, {'text': text, 'messages': messages})
+    return text, messages

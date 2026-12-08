@@ -9,6 +9,10 @@ path is relative to the working folder, where tools/testdata/link.sh links the u
 - find: Windows ignores letter case in file names and Linux does not, so an exported file whose case differs from
   the reference to it is found on Windows only.
 On Windows each helper returns what the plain code did before.
+
+One more covers the user's Windows machine itself, where long paths are off (LongPathsEnabled 0):
+- long_path: a path of 260 characters or more is one Python cannot open or see (Path.is_file() says False without an
+  error); its extended-length form (the \\\\?\\ prefix) can. Deep task folders under out/edits reach it.
 """
 import os
 import re
@@ -109,3 +113,24 @@ def find(path):
             return None
         current = current / hit
     return current if p.is_absolute() else Path(os.path.normpath(current))
+
+
+LONG_PATH_FROM = 248     # CreateDirectory's limit (MAX_PATH 260 less 12); file paths fail from 260
+_LONG = '\\\\?\\'        # the extended-length prefix, \\?\
+
+
+def long_path(path):
+    """`path` (str or Path) as Windows' extended-length form when its absolute path is LONG_PATH_FROM characters or
+    more, so it can be listed, opened and tested without long paths enabled; anything shorter, and every path off
+    Windows, comes back unchanged (the same type). effectjob's HLSL step said 'material(s) named by the effect not on
+    disk' for a UE 5.6 study effect's aura companion, its GroundAura material present at 260 characters (2026-12-01)."""
+    if os.name != 'nt' or path is None:
+        return path
+    s = str(path)
+    if s.startswith(_LONG):
+        return path
+    a = os.path.abspath(s)
+    if len(a) < LONG_PATH_FROM:
+        return path
+    a = _LONG + 'UNC\\' + a[2:] if a.startswith('\\\\') else _LONG + a
+    return Path(a) if isinstance(path, Path) else a

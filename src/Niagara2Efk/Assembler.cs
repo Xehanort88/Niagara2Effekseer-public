@@ -1348,10 +1348,7 @@ namespace Niagara2Efk
 						Path.GetFileNameWithoutExtension(runtimeName) + suffix + Path.GetExtension(runtimeName));
 				}
 
-				// Packaging into the source effect's own folder makes a file its
-				// own destination, and File.Copy onto itself throws.
-				if (!SamePath(runtimeSrc, runtimeDest))
-					File.Copy(runtimeSrc, runtimeDest, true);
+				CopyUnlessSame(runtimeSrc, runtimeDest);
 				copied++;
 				if (live) liveCopied++;
 				bySource[runtimeSrc] = runtimeDest;
@@ -1368,14 +1365,28 @@ namespace Niagara2Efk
 
 				if (File.Exists(sourceAbs))
 				{
-					if (!SamePath(sourceAbs, authoredDest))
-						File.Copy(sourceAbs, authoredDest, true);
+					CopyUnlessSame(sourceAbs, authoredDest);
 					copied++;
 					byDest[authoredDest] = sourceAbs;
 				}
 
 				bySource[sourceAbs] = authoredDest;
 				return authoredDest;
+			}
+
+			/// <summary>
+			/// Packaging into the source effect's own folder makes a file its own
+			/// destination, and File.Copy onto itself throws. The same file can be
+			/// spelled two ways (a worktree's out/ junction, a symlink, a resolved
+			/// against an unresolved path: isolate's in-place probe edits, 2026-12-02
+			/// and 2026-12-04), so a destination already holding the same bytes is
+			/// left as it is, whatever its spelling. Different bytes are overwritten.
+			/// </summary>
+			static void CopyUnlessSame(string src, string dest)
+			{
+				if (SamePath(src, dest)) return;
+				if (File.Exists(dest) && SameFile(dest, src)) return;
+				File.Copy(src, dest, true);
 			}
 
 			static bool SamePath(string a, string b)

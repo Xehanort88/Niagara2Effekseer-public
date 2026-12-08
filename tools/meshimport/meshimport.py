@@ -176,6 +176,52 @@ def weld(p):
     return out
 
 
+BYTE_OFFSET = 1/255        # FModel's decode of UE's SNORM normal byte s: (s+128)/127.5-1 = s/127.5 + 1/255
+BYTE_BAND = (0.0036, 0.0043)   # |s/127.5 + 1/255| for s = 0 or -1, after FModel's renormalizing (0.0039..0.0040)
+BYTE_GAP = 0.011               # the next byte values are +-0.0118: a component nearer to 0 lies on the band or is no byte
+
+
+def byte_normal_bias(p):
+    """True when the primitive's provided normals and tangents are UE 8-bit normals as FModel (CUE4Parse) decodes
+    them: UE 4.20+ stores each component as a signed byte s (the GPU reads s/127, a source 0 as 0.000), CUE4Parse
+    flips the sign bit and reads (s+128)/127.5-1 = s/127.5 + 1/255, then renormalizes. Every component then carries
+    +1/255 (a source 0 reads 0.0039, a source -1 reads -0.992 against +1's 1.000). Told apart from a float mesh by its
+    near-zero components: there is at least one, and every component within BYTE_GAP of 0 sits on the s = 0 / -1 band
+    (an exact 0, or any value between the byte steps, means float normals: left as they are). A mesh with no component
+    near 0 cannot be told and is left as it is."""
+    comps = [c for v in (p['normal'] or []) for c in v] + [c for v in (p['tangent'] or []) for c in v[:3]]
+    near = [abs(c) for c in comps if abs(c) < BYTE_GAP]
+    return bool(near) and all(BYTE_BAND[0] <= c <= BYTE_BAND[1] for c in near)
+
+
+def unbias_normals(p):
+    """(primitive, record): the primitive with FModel's +1/255 taken off every provided normal and tangent component
+    and each vector renormalized (a residual under 1e-3, a source 0 off by FModel's renormalizing, set to 0; the next
+    byte is 0.0078 away) and each tangent sign set to +-1, when byte_normal_bias finds the bias; else unchanged.
+    Effekseer, like UE, turns a model particle's normal by the plain model matrix (EffekseerMaterialCompiler
+    GLSLGenerator ShaderGenerator.cpp: normalize(mat3(ModelMatrix) * a_Normal)), so a mesh stretched 0.07 x 9.6 x 0.07
+    multiplied the 0.0039 along its axis by 137 and tilted every normal ~28 deg (a BD2 study effect's pillar, whose fresnel
+    then drew at ~0.3 of the game)."""
+    if not byte_normal_bias(p):
+        return p, {'byte_bias': False}
+    zeroed = [0, 0]
+
+    def fix(v, k):
+        v = [c - BYTE_OFFSET for c in v]
+        n = math.sqrt(sum(c*c for c in v)) or 1.0
+        v = [c/n for c in v]
+        zeroed[k] += sum(1 for c in v if 0 < abs(c) < 1e-3)
+        return norm([0.0 if abs(c) < 1e-3 else c for c in v])
+
+    out = dict(p)
+    if p['normal'] is not None:
+        out['normal'] = [fix(v, 0) for v in p['normal']]
+    if p['tangent'] is not None:
+        out['tangent'] = [fix(v[:3], 1)+[-1.0 if v[3] < 0 else 1.0] for v in p['tangent']]
+    return out, {'byte_bias': True, 'offset_removed': BYTE_OFFSET, 'normal_components_zeroed': zeroed[0],
+                 'tangent_components_zeroed': zeroed[1]}
+
+
 def vertices(p, center, scale, tile=None, colours=False):
     nrm = p['normal']
     if nrm is None:
@@ -504,6 +550,10 @@ def parser():
     p.add_argument('--no-weld',action='store_true',
                    help='keep duplicate vertices; only for reproducing models built before welding '
                         '(generated tangents are then per triangle, which can show facets)')
+    p.add_argument('--keep-normal-bias',action='store_true',
+                   help="keep FModel's +1/255 on every normal and tangent component of a UE 8-bit normal mesh (a source 0 "
+                        'as 0.0039); only for reproducing models imported before 2026-12-05, whose stretched meshes tilt '
+                        'their normals')
     p.add_argument('--uv2-centre',type=float,metavar='CM_PER_UNIT',
                    help='write an Effekseer 1.8 (v6) model whose UV2 holds each vertex offset from the origin in Unreal cm '
                         '(|x|, |(y, z)| in Unreal axes) at this many cm per model unit (40 at --scale 2.5): a material '
@@ -543,6 +593,7 @@ def run(args):
     rows,faces,sections,core_indices,source_uv = [],[],[],[],[]
     for p in source:
         merged = p if args.no_weld else weld(p)
+        merged, bias = (merged, {'byte_bias': 'kept (--keep-normal-bias)'}) if args.keep_normal_bias else unbias_normals(merged)
         source_uv.extend(merged['uv'])
         tile = materials.index(p['material']) if len(materials) > 1 else None
         if tile is not None:
@@ -554,7 +605,7 @@ def run(args):
         rows.extend(vs)
         sections.append({'material':p['material'],'source_vertices':len(p['pos']),'vertices':len(vs),'triangles':len(p['faces']),
                          'degenerate_uv_triangles':degenerate,'tangents':'provided' if p['tangent'] is not None else ('generated, no weld' if args.no_weld else 'generated after weld'),
-                         'normals':'provided' if p['normal'] is not None else 'generated'})
+                         'normals':'provided' if p['normal'] is not None else 'generated','normal_byte_bias':bias})
     args.out.mkdir(parents=True,exist_ok=True)
     for folder in ['Model','Texture','Materials']: (args.out/folder).mkdir(exist_ok=True)
     rotate(rows,angles)

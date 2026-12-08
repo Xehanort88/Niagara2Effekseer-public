@@ -278,6 +278,16 @@ namespace Niagara2Efk
 		/// <summary>Where relative resource paths in the spec resolve from.</summary>
 		static string editSpecDir;
 
+		/// <summary>
+		/// edit --shared-folder: the output folder's resources belong to other effects
+		/// too, so a resource the copier saved under a hash suffix (a different file of
+		/// the same name was already there) passes the read-back when it holds the
+		/// asked file's bytes.
+		/// </summary>
+		static bool editSharedFolder;
+		/// <summary>Renamed copies already reported by a SHARED: line (several nodes may read one).</summary>
+		static readonly HashSet<string> editSharedReported = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
 		class Applied
 		{
 			public string Node, Key, Before, Wanted, After;
@@ -486,8 +496,10 @@ namespace Niagara2Efk
 			return true;
 		}
 
-		public static int RunEdit(string specPath, string outPath)
+		public static int RunEdit(string specPath, string outPath, bool sharedFolder = false)
 		{
+			editSharedFolder = sharedFolder;
+			editSharedReported.Clear();
 			EditSpec spec;
 			try
 			{
@@ -1525,13 +1537,14 @@ namespace Niagara2Efk
 				case Effekseer.Data.Value.String str:
 					s = "\"" + str.Value + "\"";
 					return true;
+				// An HSVA colour holds raw H, S, V bytes: labelled so, never read as RGB.
 				case Effekseer.Data.Value.Color c:
-					s = "rgba(" + c.R.Value + ", " + c.G.Value + ", " + c.B.Value + ", " + c.A.Value + ")";
+					s = (c.GetColorSpace() == ColorSpace.HSVA ? "hsva(" : "rgba(") + c.R.Value + ", " + c.G.Value + ", " + c.B.Value + ", " + c.A.Value + ")";
 					return true;
 				case Effekseer.Data.Value.ColorWithRandom cr:
 					string d1, d2, d3, d4;
 					TryDescribe(cr.R, out d1); TryDescribe(cr.G, out d2); TryDescribe(cr.B, out d3); TryDescribe(cr.A, out d4);
-					s = "rgba(" + d1 + ", " + d2 + ", " + d3 + ", " + d4 + ")";
+					s = (cr.GetColorSpace() == ColorSpace.HSVA ? "hsva(" : "rgba(") + d1 + ", " + d2 + ", " + d3 + ", " + d4 + ")";
 					return true;
 				// The index into the project's list and the model's name; the
 				// model's own values are dumped once, under "### procedural <i>".
@@ -1582,13 +1595,33 @@ namespace Niagara2Efk
 
 		// Private extension: explicit byte-valued RGBA bounds, without flattening randomness.
 		static bool TryColourRange(JsonElement j, out int[] lo, out int[] hi, out string err)
+			=> TryColourRange(j, out lo, out hi, out _, out err);
+
+		/// <summary>
+		/// A colour range {"min": [4 bytes], "max": [4 bytes]}, optionally with
+		/// "space": "rgba" or "hsva" (null when absent: the slot keeps its space).
+		/// In HSVA the first three bytes are the runtime's raw H, S, V (H 0..252 a
+		/// full turn, HSVToRGB): a random brightness at one hue, which RGBA's
+		/// channel-by-channel draw cannot give.
+		/// </summary>
+		static bool TryColourRange(JsonElement j, out int[] lo, out int[] hi, out ColorSpace? space, out string err)
 		{
-			lo = null; hi = null; err = null;
-			if (j.ValueKind != JsonValueKind.Object || j.EnumerateObject().Count() != 2 ||
+			lo = null; hi = null; err = null; space = null;
+			int props = j.ValueKind == JsonValueKind.Object ? j.EnumerateObject().Count() : 0;
+			bool hasSpace = j.ValueKind == JsonValueKind.Object && j.TryGetProperty("space", out _);
+			if (j.ValueKind != JsonValueKind.Object || props != (hasSpace ? 3 : 2) ||
 				!j.TryGetProperty("min", out var min) || !j.TryGetProperty("max", out var max) ||
 				min.ValueKind != JsonValueKind.Array || max.ValueKind != JsonValueKind.Array ||
 				min.GetArrayLength() != 4 || max.GetArrayLength() != 4)
-			{ err = "colour range requires min and max arrays of four RGBA bytes"; return false; }
+			{ err = "colour range requires min and max arrays of four RGBA bytes (and optionally \"space\": \"rgba\" or \"hsva\")"; return false; }
+			if (hasSpace)
+			{
+				var sp = j.GetProperty("space");
+				string name = sp.ValueKind == JsonValueKind.String ? sp.GetString() : null;
+				if (string.Equals(name, "rgba", StringComparison.OrdinalIgnoreCase)) space = ColorSpace.RGBA;
+				else if (string.Equals(name, "hsva", StringComparison.OrdinalIgnoreCase)) space = ColorSpace.HSVA;
+				else { err = "colour range \"space\" must be \"rgba\" or \"hsva\", got " + sp.GetRawText(); return false; }
+			}
 			lo = new int[4]; hi = new int[4];
 			for (int i = 0; i < 4; i++)
 			{
@@ -1664,7 +1697,9 @@ namespace Niagara2Efk
 					c.SetValue((int)arr[0], (int)arr[1], (int)arr[2], arr.Length == 4 ? (int)arr[3] : c.A.Value); return true;
 				case Effekseer.Data.Value.ColorWithRandom cr when j.ValueKind == JsonValueKind.Object:
 				{
-					if (!TryColourRange(j, out var lo, out var hi, out err)) return false;
+					if (!TryColourRange(j, out var lo, out var hi, out var space, out err)) return false;
+					// The space first, unconverted: the ends below are given in it.
+					if (space.HasValue) cr.SetColorSpace(space.Value, false, false);
 					// Setters can move the opposite bound; land both endpoints explicitly.
 					cr.SetMax(hi[0], hi[1], hi[2], hi[3]);
 					cr.SetMin(lo[0], lo[1], lo[2], lo[3]);
@@ -2058,16 +2093,46 @@ namespace Niagara2Efk
 			return null;
 		}
 
+		/// <summary>
+		/// Whether the resource the copier saved under a hash suffix holds exactly the
+		/// file the spec asked for (resolved as the setter did, relative to the spec).
+		/// A model is compared on the .efkmodel the runtime reads, and on its authored
+		/// mesh too when both sides have one.
+		/// </summary>
+		static bool RenamedCopyHolds(Effekseer.Data.Value.Path pv, string asked)
+		{
+			string saved = pv.AbsolutePath ?? "";
+			string source = Path.IsPathRooted(asked) ? asked : Path.GetFullPath(Path.Combine(editSpecDir, asked));
+			var pairs = new List<(string copy, string original)>();
+			bool model = pv is Effekseer.Data.Value.PathForModel &&
+						 !Path.GetExtension(source).Equals(".efkmodel", StringComparison.OrdinalIgnoreCase);
+			if (model)
+			{
+				pairs.Add((Path.ChangeExtension(saved, ".efkmodel"), Path.ChangeExtension(source, ".efkmodel")));
+				if (File.Exists(source) || File.Exists(saved)) pairs.Add((saved, source));
+			}
+			else
+				pairs.Add((saved, source));
+			foreach (var (copy, original) in pairs)
+			{
+				if (!File.Exists(copy) || !File.Exists(original)) return false;
+				if (!File.ReadAllBytes(copy).AsSpan().SequenceEqual(File.ReadAllBytes(original))) return false;
+			}
+			return true;
+		}
+
 		static bool Matches(Leaf leaf, JsonElement wanted, out string why)
 		{
 			why = null;
 			if (leaf.Value is Effekseer.Data.Value.ColorWithRandom cr && wanted.ValueKind == JsonValueKind.Object)
 			{
-				if (!TryColourRange(wanted, out var lo, out var hi, out why)) return false;
+				if (!TryColourRange(wanted, out var lo, out var hi, out var space, out why)) return false;
 				int[] actualMin = { cr.R.GetMin(), cr.G.GetMin(), cr.B.GetMin(), cr.A.GetMin() };
 				int[] actualMax = { cr.R.GetMax(), cr.G.GetMax(), cr.B.GetMax(), cr.A.GetMax() };
 				if (!actualMin.SequenceEqual(lo) || !actualMax.SequenceEqual(hi))
 				{ why = "saved RGBA range endpoints differ"; return false; }
+				if (space.HasValue && cr.GetColorSpace() != space.Value)
+				{ why = "saved colour space is " + cr.GetColorSpace() + ", not " + space.Value; return false; }
 				return true;
 			}
 			// A path is copied beside the output, so only its file name survives.
@@ -2081,8 +2146,23 @@ namespace Niagara2Efk
 				if (System.Text.RegularExpressions.Regex.IsMatch(saved,
 						"^" + System.Text.RegularExpressions.Regex.Escape(Path.GetFileNameWithoutExtension(asked)) + "_[0-9A-Fa-f]{6}" +
 						System.Text.RegularExpressions.Regex.Escape(Path.GetExtension(asked)) + "$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+				{
+					// In a shared folder (--shared-folder) the same-named file is another
+					// effect's, and the renamed copy is right if it holds the asked bytes.
+					if (editSharedFolder)
+					{
+						if (RenamedCopyHolds(pv, wanted.GetString()))
+						{
+							if (editSharedReported.Add(saved))
+								Console.WriteLine("SHARED: a different " + asked + " is already beside the output (another effect's), so this effect's copy is saved as " + saved);
+							return true;
+						}
+						why = "saved as " + saved + " beside a different " + asked + ", but that copy does not hold the asked file's bytes";
+						return false;
+					}
 					why = "a different " + asked + " was already beside the output, so this one was saved as " + saved +
 						  "; if that copy is stale (an earlier build of a regenerated texture), delete it and rebuild, or give the new texture its own name";
+				}
 				return false;
 			}
 			if (leaf.Value is Effekseer.Data.Value.String sv && wanted.ValueKind == JsonValueKind.String)

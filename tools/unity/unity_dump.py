@@ -23,7 +23,11 @@ Mesh vertex count, Shader name), never pixel or vertex data. `--export-textures`
 those as PNG / OBJ under `textures/` and `meshes/` and record the file in the trimmed object. An OBJ is UnityPy's
 export, which negates X (positions and normals) to make Unity's left-handed mesh right-handed: negate x and nx back
 for Unity coordinates (the file's first line and the record's `obj_mirror` say so). A Unity study effect's emitter mesh,
-read as is, launched every blade against its orbit.
+read as is, launched every blade against its orbit. The mesh's vertex colours (Unity's `m_Colors`, which Unity
+multiplies into the particle colour) follow the OBJ's faces as comment lines, `#vc r g b a` (0..1) per `v` line in
+order, or one `# unity_dump vertex colours: none` line; the record's `vertex_colours` says which. Most Studio FX meshes
+fade their edges this way (a WotR ray spell's front wave, shockwaves and `*_AlphaEdge` discs: 41 to 20 of their vertices
+at alpha 0); OBJs dumped before 2026-12-06 have neither line, so their colours are unknown.
 Exit 0 every root dumped, 1 something failed (printed, and listed in `dump-report.json`), 2 usage error or no match.
 """
 import argparse
@@ -44,6 +48,26 @@ TRIM_FIELDS = {'Texture2D': ('m_Width', 'm_Height', 'm_TextureFormat', 'm_MipCou
 
 OBJ_HEADER = ('# unity_dump: UnityPy OBJ export, X negated (positions and normals; Unity meshes are left-handed): '
               'negate x and nx back for Unity coordinates\n')
+OBJ_NO_COLOURS = '# unity_dump vertex colours: none\n'
+
+
+def mesh_colours(mesh):
+    """(vertex colours or None, vertex count) of a parsed UnityPy Mesh, in the order its OBJ export writes `v`."""
+    from UnityPy.helpers.MeshHelper import MeshHandler
+    h = MeshHandler(mesh)
+    h.process()
+    return h.m_Colors, len(h.m_Vertices or [])
+
+
+def obj_colour_lines(colours, count):
+    """`#vc r g b a` lines (0..1) for a mesh's vertex colours, one per OBJ `v` line; UnityPy gives a UNorm8 colour
+    channel as 0..255 and an old-style `m_Colors` as 0..1. None when the mesh has none (or a count that does not
+    match its vertices)."""
+    if not colours or len(colours) != count:
+        return None
+    rows = [[float(x) for x in (list(c) + [1.0] * 4)[:4]] for c in colours]
+    div = 255.0 if max(max(r) for r in rows) > 1.0 else 1.0
+    return ''.join('#vc %.6g %.6g %.6g %.6g\n' % tuple(min(1.0, max(0.0, x / div)) for x in r) for r in rows)
 
 
 def is_pptr(v):
@@ -192,6 +216,8 @@ class Dumper:
             extra['exported'] = self._export(t, cls, data.get('m_Name'))
             if cls == 'Mesh' and extra['exported']:
                 extra['obj_mirror'] = 'x'
+                text = (self.export_dir / extra['exported']).read_text(encoding='utf-8', errors='replace')
+                extra['vertex_colours'] = True if '\n#vc ' in text else False if OBJ_NO_COLOURS in text else None
         self._add(t, data, trimmed=True, extra=extra)
 
     def _export(self, t, cls, name):
@@ -206,7 +232,13 @@ class Dumper:
             if cls == 'Texture2D':
                 o.image.save(path)
             else:
-                path.write_text(OBJ_HEADER + o.export(), encoding='utf-8')
+                text = o.export()
+                try:
+                    tail = obj_colour_lines(*mesh_colours(o)) or OBJ_NO_COLOURS
+                except Exception as ex:          # the OBJ is still written; without either line its colours are unknown
+                    self.errors.append('vertex colours of %s (%s): %s: %s' % (self.oid(t), name, type(ex).__name__, ex))
+                    tail = ''
+                path.write_text(OBJ_HEADER + text + tail, encoding='utf-8')
         except Exception as ex:
             self.errors.append('export %s (%s): %s: %s' % (self.oid(t), cls, type(ex).__name__, ex))
             return None

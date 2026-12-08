@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading.Tasks;
 using Effekseer;
 using Effekseer.Data;
@@ -57,7 +58,11 @@ namespace Niagara2Efk
 			public int Sampling { get; set; }
 			public float OffsetMin { get; set; }
 			public float OffsetMax { get; set; }
+			/// <summary>Every key with its handles. The saved report keeps it only on a curve with a finding
+			/// (Slim): a whole project's keys made a 2 GB report. KeyCount is always there.</summary>
+			[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
 			public List<Key> Keys { get; set; } = new List<Key>();
+			public int KeyCount { get; set; }
 			public string Signature { get; set; }
 			public List<int> OffGridKeys { get; set; } = new List<int>();
 			public List<int> PercentOutsideKeys { get; set; } = new List<int>();
@@ -130,6 +135,13 @@ namespace Niagara2Efk
 
 		static string F(double value) => value.ToString("G9", CultureInfo.InvariantCulture);
 		static bool HasFinding(Curve c) => c.OffGridKeys.Count > 0 || c.PercentOutsideKeys.Count > 0;
+		/// <summary>Drops the key lists the saved report does not need: those of curves with nothing to show.</summary>
+		static void Slim(Report report)
+		{
+			foreach (var effect in report.Effects)
+				foreach (var c in effect.Curves)
+					if (!HasFinding(c) && c.EvaluationError == null) c.Keys = null;
+		}
 		static string Signature(Curve c)
 		{
 			// The brief's identity is keys + Sampling + Timeline, independent of
@@ -148,6 +160,7 @@ namespace Niagara2Efk
 					LeftX = k.LeftX, LeftY = k.LeftY, RightX = k.RightX, RightY = k.RightY,
 					Interpolation = k.InterpolationType.ToString() }).ToList() };
 			c.Signature = Signature(c);
+			c.KeyCount = c.Keys.Count;
 			if (!analyse) return c;
 			int first = keys[0].Frame, last = keys[keys.Length - 1].Frame;
 			bool playsTail = PlaysShortTail(runtime);
@@ -258,7 +271,8 @@ namespace Niagara2Efk
 			{
 				Effekseer.Utils.Logger.LogPath = log;
 				Core.New();
-				if (!Core.LoadFrom(result.File)) result.Error = "Core.LoadFrom rejected the file";
+				if (EfkChunks.LacksEditorData(result.File)) result.Error = EfkChunks.NoEditorData;
+				else if (!Core.LoadFrom(result.File)) result.Error = "Core.LoadFrom rejected the file";
 				else
 				{
 					Nodes(Core.Root, "", result.Curves, args[1] == "analyse", args[2]);
@@ -343,7 +357,13 @@ namespace Niagara2Efk
 			Directory.CreateDirectory(Path.GetDirectoryName(file));
 			// Unique temporary file permits concurrent lint commands without truncation.
 			string temporary = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
-			try { File.WriteAllText(temporary, JsonSerializer.Serialize(data, Json)); File.Move(temporary, file, true); }
+			try
+			{
+				// Through a stream: a whole project's report (635 effects, every curve's keys) as one string ran out
+				// of memory.
+				using (FileStream stream = File.Create(temporary)) JsonSerializer.Serialize(stream, data, Json);
+				File.Move(temporary, file, true);
+			}
 			finally { if (File.Exists(temporary)) File.Delete(temporary); }
 		}
 		static Dictionary<string, string> Corpus(string catalogue, string cacheFile, string outputJson, string other, Report report)
@@ -483,7 +503,7 @@ namespace Niagara2Efk
 				report.TargetEffects = report.Effects.Count;
 				report.UnreadableEffects = report.Effects.Count(e => e.Error != null);
 				report.Complete = report.TargetEffects > 0 && report.UnreadableEffects == 0 && report.UncountedEffects == 0;
-				if (json != null) SaveJson(json, report);
+				if (json != null) { Slim(report); SaveJson(json, report); }
 				Console.WriteLine("LINT: {0} effects, {1} ours / {2} pack findings, {3} unreadable effects (runtime {4})", report.Effects.Count, report.OursFindings, report.PackFindings, report.UnreadableEffects, runtime);
 				if (report.DepthFindings > 0)
 					Console.WriteLine("LINT DEPTH: {0} drawn node(s) with a DepthOffset at or past RPGReactor's near plane ({1} units; DEPTH lines above): check they draw (exit status unchanged)",

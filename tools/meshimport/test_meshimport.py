@@ -14,9 +14,10 @@ import meshimport as m
 WORK = None
 
 
-def write_glb(path, transform=None, animation=False, mode=4, skin=False, colours=None):
-    attributes = {'POSITION':[[0,0,0],[1,0,0],[0,1,0]], 'NORMAL':[[0,0,1]]*3,'TEXCOORD_0':[[0,0],[1,0],[0,1]]}
+def write_glb(path, transform=None, animation=False, mode=4, skin=False, colours=None, normals=None, tangents=None):
+    attributes = {'POSITION':[[0,0,0],[1,0,0],[0,1,0]], 'NORMAL':normals or [[0,0,1]]*3,'TEXCOORD_0':[[0,0],[1,0],[0,1]]}
     if colours: attributes['COLOR_0'] = colours
+    if tangents: attributes['TANGENT'] = tangents
     binary,views,accessors,indices = bytearray(),[],[],{}
     for name,rows in attributes.items():
         offset = len(binary)
@@ -38,6 +39,14 @@ def write_glb(path, transform=None, animation=False, mode=4, skin=False, colours
     raw = struct.pack('<4sII',b'glTF',2,28+len(data)+len(binary))+struct.pack('<I4s',len(data),b'JSON')+data+struct.pack('<I4s',len(binary),b'BIN\0')+binary
     path.write_bytes(raw)
     return path
+
+
+def fmodel(v, w=None):
+    """A unit vector as FModel (CUE4Parse) decodes UE 4.20+'s signed-byte normal: s = round(127 x), read as
+    (s + 128) / 127.5 - 1, then renormalized (the tangent sign w too, unnormalized)."""
+    d = [(round(127*c)+128)/127.5-1 for c in v]
+    n = math.sqrt(sum(c*c for c in d))
+    return [c/n for c in d] + ([] if w is None else [(round(127*w)+128)/127.5-1])
 
 
 class Checks(unittest.TestCase):
@@ -171,6 +180,47 @@ class Checks(unittest.TestCase):
         p = self.triangle(); p['tangent'] = [[2,0,0,-1]]*3
         rows,_ = m.vertices(p,[0,0,0],1)
         self.assertEqual(rows[0][6:12],[0,-1,0,1,0,0])
+
+    def test_byte_normal_bias_removed(self):
+        # FModel stores a UE byte normal's 0 as 0.0039 (+1/255 on every component); Effekseer turns a model's normal
+        # by the plain model matrix, so a BD2 study effect's pillar (a cylinder at 0.07 x 9.6 x 0.07) tilted its normals
+        # ~28 deg and its fresnel drew at ~0.3 of the game. The import takes the offset off; --keep-normal-bias keeps it.
+        src = [[0.6,0,0.8],[-1,0,0],[0,0,1]]
+        glb = write_glb(WORK/'bias.glb', normals=[fmodel(v) for v in src],
+                        tangents=[fmodel([0.8,0,-0.6],1),fmodel([0,0,1],-1),fmodel([1,0,0],1)])
+        self.assertTrue(abs(m.GLB(glb).primitives()[0][0]['normal'][1][1]-0.0039) < 1e-4)    # the fault, as read
+        scale = [0.07,9.6,0.07]
+        def tilt(n):     # degrees out of the horizontal plane after the plain model matrix, as the material sees it
+            t = [a*b for a,b in zip(n,scale)]
+            return math.degrees(math.asin(abs(t[1])/math.sqrt(sum(c*c for c in t))))
+        for flag,biased in [([],False),(['--keep-normal-bias'],True)]:
+            out = WORK/('bias-'+str(biased))
+            rep = m.run(m.parser().parse_args([str(glb),'--out',str(out),'--size','8']+flag))
+            rows,_ = m.parse_model((out/'Model'/'bias.efkmodel').read_bytes())
+            if biased:
+                self.assertEqual(rep['sections'][0]['normal_byte_bias'],{'byte_bias':'kept (--keep-normal-bias)'})
+                self.assertGreater(min(tilt(r[3:6]) for r in rows),20)
+                continue
+            self.assertTrue(rep['sections'][0]['normal_byte_bias']['byte_bias'])
+            for r,v in zip(rows,[[0.6,0,0.8],[-1,0,0],[0,0,1]]):
+                for got,want in zip(r[3:6],v): self.assertAlmostEqual(got,want,places=2)
+                self.assertEqual(r[4],0.0)                                          # a source 0 is 0 again
+                self.assertEqual(tilt(r[3:6]),0.0)
+                self.assertAlmostEqual(math.sqrt(sum(c*c for c in r[6:9])),1.0,places=6)   # binormal: sign w = +-1
+            for r,v in zip(rows,[[0.8,0,-0.6],[0,0,1],[1,0,0]]):
+                for got,want in zip(r[9:12],v): self.assertAlmostEqual(got,want,places=2)
+            self.assertEqual(rows[1][9:12],[0,0,1])                                 # 0 and +-1 exact
+            self.assertEqual(rows[1][6:9],[0,-1,0])                                 # cross(n, t) x -1, unit
+
+    def test_float_normals_untouched(self):
+        # Normals off the byte steps (an exact 0, or a value between steps) are float normals: left as they are
+        for n in ([[0,0,1]]*3,[[0.002,0,1]]*3,[[0.0039,0.0061,1]]*3):
+            p = m.GLB(write_glb(WORK/'float.glb', normals=n)).primitives()[0][0]
+            q,rec = m.unbias_normals(p)
+            self.assertEqual(rec,{'byte_bias':False})
+            self.assertIs(q,p)
+        p = m.GLB(write_glb(WORK/'nonear.glb', normals=[fmodel([0.6,0.48,0.64])]*3)).primitives()[0][0]
+        self.assertFalse(m.byte_normal_bias(p))         # nothing near 0: cannot be told, left as it is
 
     def test_rotation_complete_basis(self):
         rows,_ = m.vertices(self.triangle(),[0,0,0],1)
