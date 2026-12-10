@@ -8,7 +8,11 @@ use; anything else raises ReplayError) on every fragment, twice over the same fr
   - 'whole': with the depth texture far everywhere and no depth test: the layer with nothing of the scene in front of
     it and no soft fade on scene depth, as an RPG Reactor overlay draws it (no floor, no enemy body).
 A fragment's own light is o0.rgb for additive (One Add One) and opaque (One Add Zero, or blending off) draws,
-o0.a x o0.rgb for alpha draws (SrcAlpha Add InvSrcAlpha); other blends raise ReplayError. Ported from a
+o0.a x o0.rgb for alpha draws (SrcAlpha Add InvSrcAlpha); other blends raise ReplayError. An alpha draw's light is its
+fragments blended per pixel over black in draw order (since 2026-12-08; they were summed, which over-reads where its
+instances overlap: an OT2 study skill's cylinder 1.4-3.1x), as ot2measure's own light reads the game's (net + a dst).
+Samplers that filter anisotropically are sampled so (sample_aniso, 2026-12-08), and `sincos` runs.
+Ported from a
 study's scratch script (psemu.py), which reproduced one BD2 effect's 54 additive draws within 0.984-1.025 and 6 alpha draws within 0.994-1.047; changes:
 both passes share one rasterisation, a 1 x 1 texture reads its stored texel (psemu gave 1), sample_l takes a
 per-fragment level, the viewport's offset is applied.
@@ -29,7 +33,8 @@ import ddsio  # noqa: E402
 import rdcdigest as R  # noqa: E402
 
 CHUNK = 250000              # fragments shaded at once
-MAXFRAG = 3000000           # a draw with more fragments is shaded on every k-th one, its sums scaled by k
+MAXFRAG = 3000000           # a draw with more fragments is shaded on every k-th one (an alpha draw: on every k-th
+                            # pixel, all its fragments), its sums scaled by k
 LANE = 'xyzw'
 OWN = {'One Add One': 'rgb', 'One Add Zero': 'rgb', 'SrcAlpha Add InvSrcAlpha': 'alpha'}
 
@@ -135,6 +140,45 @@ def sample2d(t, u, v, lod, st):
             a = a * (1 - fr[sel]) + b * fr[sel]
         out[sel] = a
     return out
+
+
+def aniso_max(st):
+    """The sampler's maxAnisotropy when it filters anisotropically (minify or mip Anisotropic), else 0."""
+    f = st.get('filter') or {}
+    if 'Anisotropic' not in (f.get('minify'), f.get('mip')):
+        return 0.0
+    return float(st.get('maxAnisotropy') or 0)
+
+
+def sample_aniso(t, u, v, derivs, amax, bias, st):
+    """Anisotropic sample (2026-12-08): the footprint's axes Px = |d(u,v)/dx|, Py = |d(u,v)/dy| in texels of level 0;
+    N = min(ceil(Pmax / Pmin), amax) trilinear taps spread evenly along the major axis, each at the level
+    log2(Pmax / min(Pmax / Pmin, amax)), averaged: the D3D / EXT_texture_filter_anisotropic model. An isotropic sample at
+    Pmax's level blurs a ring seen at a grazing angle; OT2 particle shaders read their shape texture through an
+    Anisotropic x8 sampler, and a study skill's floor circle replayed 0.61-0.97 of the game's own light that way, 0.98-1.03
+    with this. u, v hold the fragments and their x / y
+    neighbours (3 N); derivs (du_x, dv_x, du_y, dv_y) are per fragment (N); bias a sample_b bias per fragment or None."""
+    du_x, dv_x, du_y, dv_y = derivs
+    N = du_x.shape[0]
+    h0, w0 = t.mips[0].shape[:2]
+    px_, py_ = np.hypot(du_x, dv_x), np.hypot(du_y, dv_y)
+    rho, lo = np.maximum(px_, py_), np.maximum(np.minimum(px_, py_), 1e-8)
+    ratio = np.minimum(rho / lo, amax)
+    taps = np.clip(np.ceil(ratio - 1e-6), 1, amax).astype(np.int64)
+    lod1 = np.log2(np.maximum(rho / ratio, 1e-8))
+    if bias is not None:
+        lod1 = lod1 + bias
+    maj = px_ >= py_
+    au, av = np.where(maj, du_x, du_y) / w0, np.where(maj, dv_x, dv_y) / h0     # the major axis in UV
+    T3 = lambda x: np.concatenate([x, x, x])                                    # noqa: E731
+    lod, n3, au3, av3 = T3(lod1), T3(taps), T3(au), T3(av)
+    lin = dict(st, filter=dict(st.get('filter') or {}, minify='Linear', magnify='Linear', mip='Linear'))
+    acc = np.zeros((3 * N, 4), np.float32)
+    for k in range(int(taps.max()) if N else 0):
+        sel = n3 > k
+        o = (k + 0.5) / n3[sel] - 0.5
+        acc[sel] += sample2d(t, u[sel] + o * au3[sel], v[sel] + o * av3[sel], lod[sel], lin)
+    return acc / n3[:, None]
 
 
 # ------------------------------------------------------------------------------------------------ DXBC
@@ -271,6 +315,14 @@ class Machine:
                 texel = self.sample_fn(kind, slot, samp, coords, extra)
                 self.dst(ops[0], [texel[:, LANE.index(c)] for c in swz], sat)
                 continue
+            if base == 'sincos':                                  # sincos dst_sin, dst_cos, src (either dst null)
+                x = self.src(ops[2])
+                with np.errstate(all='ignore'):
+                    if ops[0] != 'null':
+                        self.dst(ops[0], [np.sin(v) for v in x], sat)
+                    if ops[1] != 'null':
+                        self.dst(ops[1], [np.cos(v) for v in x], sat)
+                continue
             a = self.src(ops[1]) if len(ops) > 1 else None
             b = self.src(ops[2]) if len(ops) > 2 else None
             c = self.src(ops[3]) if len(ops) > 3 else None
@@ -400,11 +452,16 @@ def shade(prog, T, FX, FY, FT, attrs, regs, cbs, sample_fn, own='rgb', depth_tes
           image=None, origin=(0.0, 0.0)):
     """Sum of the fragments' own light (R, G, B), fragments, stride. attrs: {v register: (triangles, 3, 4)}; regs: {v
     register: semantic}; sample_fn(kind, slot, sampler, coords, extra, frag_x, frag_y); depth_test(x, y, z) -> bool mask
-    (None: no test). image: an (H, W, 3) array the light is added into (pixel x - origin[0], y - origin[1]), or None."""
+    (None: no test). image: an (H, W, 3) array the light is added into (pixel x - origin[0], y - origin[1]), or None.
+    own 'alpha': the fragments' premultiplied light composited per pixel in draw order (composite_over_black), and a
+    draw past maxfrag thinned by pixel (pixel_pick), so each kept pixel holds all its layers."""
+    alpha = own == 'alpha'
     stride = max(1, int(math.ceil(len(FX) / float(maxfrag)))) if image is None else 1
     if stride > 1:
-        FX, FY, FT = FX[::stride], FY[::stride], FT[::stride]
+        keep = pixel_pick(FX, FY, stride) if alpha else slice(None, None, stride)
+        FX, FY, FT = FX[keep], FY[keep], FT[keep]
     tot = np.zeros(3)
+    layers = []
     for s0 in range(0, len(FX), CHUNK):
         qx, qy, ti = FX[s0:s0 + CHUNK], FY[s0:s0 + CHUNK], FT[s0:s0 + CHUNK]
         N = len(qx)
@@ -433,16 +490,56 @@ def shade(prog, T, FX, FY, FT, attrs, regs, cbs, sample_fn, own='rgb', depth_tes
         mach = Machine(3 * N, inputs, cbs, lambda *a_: sample_fn(*a_, QX, QY))
         o = mach.run(prog)
         rgb = np.stack([o[0][:N], o[1][:N], o[2][:N]], 1).astype(np.float64)
-        if own == 'alpha':
-            rgb *= np.clip(o[3][:N], 0.0, 1.0).astype(np.float64)[:, None]
+        al = np.nan_to_num(np.clip(o[3][:N], 0.0, 1.0).astype(np.float64), nan=0.0)
+        if alpha:
+            rgb *= al[:, None]
         if depth_test is not None:
-            rgb[~depth_test(qx, qy, fz[:N])] = 0
+            kept = depth_test(qx, qy, fz[:N])
+            rgb[~kept] = 0
+            al = np.where(kept, al, 0.0)
         rgb = np.nan_to_num(rgb, nan=0.0, posinf=0.0, neginf=0.0)
+        if alpha:
+            layers.append((qx, qy, ti, rgb, al))
+            continue
         tot += rgb.sum(0) * stride
         if image is not None:
             np.add.at(image, ((qy - origin[1]).astype(np.int64), (qx - origin[0]).astype(np.int64)),
                       rgb.astype(np.float32))
+    if alpha and layers:
+        qx, qy, E = composite_over_black(*[np.concatenate([x[i] for x in layers]) for i in range(5)])
+        tot += E.sum(0) * stride
+        if image is not None:
+            image[(qy - origin[1]).astype(np.int64), (qx - origin[0]).astype(np.int64)] += E.astype(np.float32)
     return tot, len(FX) * stride, stride
+
+
+def pixel_pick(FX, FY, stride):
+    """Mask of the fragments on about one pixel in stride (a fixed hash of the pixel), all of each picked pixel's
+    fragments: thinning an alpha draw by pixel keeps the layers it composites."""
+    h = (FX.astype(np.int64) * 73856093) ^ (FY.astype(np.int64) * 19349663)
+    return (h % stride) == 0
+
+
+def composite_over_black(qx, qy, ti, rgb, al):
+    """Fragments of one alpha draw (pixel x, y, triangle index in draw order, premultiplied light, alpha) blended per
+    pixel over black in draw order, E = E (1 - a) + rgb: (pixel x, y, E) per covered pixel. A pixel with one fragment
+    gets that fragment's light, so a draw whose instances never overlap keeps its sum."""
+    pix = (qy.astype(np.int64) << 20) + qx.astype(np.int64)
+    order = np.lexsort((ti, pix))
+    pix, rgb, al, qx, qy = pix[order], rgb[order], al[order], qx[order], qy[order]
+    first = np.r_[True, pix[1:] != pix[:-1]]
+    grp = np.cumsum(first) - 1
+    start = np.flatnonzero(first)
+    rank = np.arange(len(pix)) - start[grp]
+    E = np.zeros((len(start), 3))
+    by = np.argsort(rank, kind='stable')
+    pos = 0
+    for cnt in np.bincount(rank):
+        sel = by[pos:pos + cnt]
+        pos += cnt
+        j = grp[sel]
+        E[j] = E[j] * (1.0 - al[sel])[:, None] + rgb[sel]
+    return qx[start], qy[start], E
 
 
 # ------------------------------------------------------------------------------------------------ a digest draw
@@ -582,6 +679,10 @@ class Replayer:
                     h0, w0 = t.mips[0].shape[:2]
                     du_x, dv_x = (u[N:2 * N] - u[:N]) * w0, (v[N:2 * N] - v[:N]) * h0
                     du_y, dv_y = (u[2 * N:] - u[:N]) * w0, (v[2 * N:] - v[:N]) * h0
+                    amax = aniso_max(st)
+                    if amax > 1:
+                        return sample_aniso(t, u, v, (du_x, dv_x, du_y, dv_y), amax,
+                                            extra[:N] if kind == 'sample_b' and extra is not None else None, st)
                     rho = np.maximum(np.hypot(du_x, dv_x), np.hypot(du_y, dv_y))
                     lod1 = np.log2(np.maximum(rho, 1e-8))
                     if kind == 'sample_b' and extra is not None:

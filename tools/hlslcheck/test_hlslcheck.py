@@ -141,6 +141,16 @@ def test_traps(check):
                        ('$F1$ a = r[2].x * 2.0;', []), ('int i = 3;', []), ('// slots: (2, 2)', []),
                        ('$F4$ c = $TEX_P0$uv1$TEX_S0$;', []), ('$F1$ a = vcolor.x * 1.80;', [])):
         check('trap: %r -> %s' % (code, want or 'none'), kinds(code) == want, kinds(code))
+    # 2026-11-23: GLSL ES 3.00 texture calls; the game compiles GLSL ES 1.00 and the material draws flat quads
+    # (fire probes of an OT2 study skill). TEX2D with a bias and a macro over the engine's own expansion are fine.
+    for code, want in (('#ifdef TEX2D\ntx3 = textureLod(efk_t5, GetUV(r2.xy), 0.0);\n#endif', ['glsl3-call']),
+                       ('tx3 = textureGrad(efk_t5, uv, dFdx(uv), dFdy(uv));', ['glsl3-call']),
+                       ('$F4$ c = texelFetch(efk_t2, ip, lv);', ['glsl3-call']),
+                       ('$F4$ c = texture(efk_t2, uv);', ['glsl3-call']),
+                       ('#ifdef TEX2D\ntx0 = TEX2D(efk_t2, GetUV(r2.xy), -0.76);\n#endif', []),
+                       ('#define texture(s,u) texture(s,u,-100.0)\ngdOx = $TEX_P3$uv$TEX_S3$.x;\n#undef texture', []),
+                       ('$F1$ mytexture = 1.0; // texture(a, b) in a comment', [])):
+        check('trap: %r -> %s' % (code.replace('\n', ' / '), want or 'none'), kinds(code) == want, kinds(code))
 
 
 if __name__ == '__main__':

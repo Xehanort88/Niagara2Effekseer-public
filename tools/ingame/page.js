@@ -37,8 +37,34 @@
       return orig(...a);
     };
   }
+  // Shaders that fail to compile or link (2026-11-24). A failed Effekseer material prints nothing and draws its
+  // sprites as flat coloured quads: five probes of an OT2 study skill with textureLod / textureGrad all read 1.171 with
+  // status ok (out/edits/needle-rebuilds-20261123/probes/invalid). The GL methods are looked up on the prototype at
+  // every call, so wrapping them here also catches contexts created before this script ran.
+  const shaderErrors = [];
+  const noteShader = (kind, log, src) => {
+    const lines = String(log || '(no log)').trim().split('\n');
+    const first = lines.find((l) => /ERROR/.test(l)) || lines[0];     // the log opens with warnings (reserved macro names)
+    const line = /ERROR:\s*\d+:(\d+)/.exec(first);
+    const at = line && src ? String(src).split('\n')[+line[1] - 1] : '';
+    const msg = kind + ': ' + first.trim().slice(0, 200) + (at ? '  | ' + at.trim().slice(0, 160) : '');
+    if (shaderErrors.length < 20 && !shaderErrors.includes(msg)) shaderErrors.push(msg);
+  };
+  for (const C of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+    if (!C || C.prototype.__shaderGuard) continue;
+    const cs = C.prototype.compileShader, lp = C.prototype.linkProgram;
+    C.prototype.compileShader = function (sh) {
+      cs.call(this, sh);
+      try { if (!this.isContextLost() && !this.getShaderParameter(sh, this.COMPILE_STATUS)) noteShader('compile', this.getShaderInfoLog(sh), this.getShaderSource(sh)); } catch (e) {}
+    };
+    C.prototype.linkProgram = function (p) {
+      lp.call(this, p);
+      try { if (!this.isContextLost() && !this.getProgramParameter(p, this.LINK_STATUS)) noteShader('link', this.getProgramInfoLog(p), ''); } catch (e) {}
+    };
+    C.prototype.__shaderGuard = true;
+  }
   const postResult = post;
-  const postWithConsole = (obj) => postResult({ ...obj, console: consoleLog });
+  const postWithConsole = (obj) => postResult({ ...obj, console: consoleLog, shaderErrors: shaderErrors.slice() });
   try {
     new PerformanceObserver((l) => { for (const e of l.getEntries()) P.longTasks.push(Math.round(e.duration)); })
       .observe({ type: 'longtask', buffered: true });

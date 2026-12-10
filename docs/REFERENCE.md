@@ -16,7 +16,7 @@ of the repository.
 | `external/Effekseer/` | Pristine shallow clone, **pinned to tag `170e`**. Do not edit. |
 | `src/EffekseerCore170e/` | Our SDK-style wrapper that builds the upstream sources at net9.0. |
 | `src/Niagara2Efk/` | Console generator. Currently sample effects + validation, not the converter. |
-| `tools/render-harness/` | Self-contained WebGL page that plays effects under the project's own 1.70e runtime. |
+| `tools/render-harness/` | Self-contained WebGL page that plays effects under the projects' 1.80.7 runtime (1.70e until 2026-11-27). |
 | `tools/parts/` | Contact-sheet pipeline: enumerate distinct parts, render each, build the sheet. |
 | `tools/fontatlas/` | Letter sheets for the POLISH Quests/Results text effects from any TTF/OTF font. |
 | `tools/meshimport/` | GLB mesh to `.efkmodel` + lit 1710 `.efkmat` (with tests). |
@@ -86,7 +86,29 @@ editor event and a logger guard; the binary stays version 1810.
 dotnet build src/Niagara2Efk1803/Niagara2Efk1803.csproj -c Release
 ```
 
-Pick the build by the runtime of the project the effect is for:
+**New work is written by the 1.8 build** (since 2026-11-27): every project runs the 1.80.7
+runtime, which plays both formats, and the user's 1.80.7 editor opens both. The 1.70 build
+stays for effects already kept in its format, each until its own next round:
+
+- a manifest builds with the 1.8 build unless it says `"runtime": {"efk18": false}`. Every
+  manifest written before carries `runtime.efk18` (it was required), so none changed its
+  build; a new round of a 1.70 effect moves to 1.8 by setting it `true` or leaving it out;
+- `build_effekseer.py`, `ot2port_build.py`, `tsport_build.py`, `build_niagara.py` and
+  `check_build.py` write with the 1.8 build unless given `--efk170` (`--efk18` is still
+  accepted). A build script from before 2026-11-27 that passed neither now writes a 1.8
+  file, with the 1.8-only features on (DirectionalBillboard for velocity sprites, ground
+  collision): add `--efk170` to rebuild it as it was;
+- `efkauthor` (`Spec.build`, `make_blank`) writes with the 1.8 build unless given
+  `tool=efktool.TOOL_170`;
+- a tool that opens an existing effect takes the build that wrote it, so an edit never
+  changes a file's format on the way: `tools/install/install.py` (by the spec's source
+  effect), `tools/gradientmap`, `tools/ingame/lightning_audit.py`, and `check_build.py` for
+  its checks. `--tool` overrides it.
+
+`tools/efktool.py` holds the two paths and these rules (`DEFAULT`, `pick(efk18)`,
+`for_file(effect)`, `binary_version(effect)`); Python tools take their tool path from it.
+Calling `dotnet ... Niagara2Efk.dll edit` by hand, pick the build by the file you edit:
+
 
 | Build | Output | Plays in |
 |---|---|---|
@@ -134,6 +156,20 @@ That list is every property 1.8 loads but no longer saves (diffed from both
 cores' `[IO(Export = false)]` attributes). Two smaller API changes are also
 gated: `Effekseer.Utl` became `Effekseer.Utils`, and `EfkEfc.Load` now returns
 success and keeps the document in `EditorData`.
+
+**Reading a dump in Python: `tools/effectjob/efkdump.py`.** `dump` prints each setting as
+the build's core saves it, so the same node reads `CommonValues/GenerationTimeOffset = 8`
+from the 1.70 build and `CommonValues/Generation/GenerationTimeOffset = 8` from the 1.8
+one. A script that looks for one spelling finds nothing in the other build's dump and
+takes its default without an error (the trim fault of 2026-11-27, § Effect manifest and
+ledger). `efkdump.read(tool, effect)` (or `parse(text)`) returns `{tree path: Node}` in
+tree order, each node's settings under their 1.70 names, the ones `edit` specs use; a
+lookup takes either spelling, and `.name` / `.path` give the header. Only tree nodes are
+returned, not the procedural-model and equation sections. `require(nodes, keys)` refuses
+a node that lacks a setting in both spellings: use it wherever a default would change
+the result. `trim.py`, `widths.py` and `poststeps.py` read through it; a new script that
+reads any of the eight settings above from a dump must too. Its table is a copy of
+`EfkCompat.cs` `Moved`, and `test_effectjob.py` fails when the two differ.
 
 Verified 2026-09-27: `selftest` gives 182/182 byte-identical on **both** builds;
 the 1.70 build still reproduces earlier outputs byte for byte; the same
@@ -349,7 +385,8 @@ It prints one line per suite: `PASS`, `SKIP` (ran, but some tests skipped: the r
 `SKIP` from the cascade suites is a failure to fix), `FAIL` (a non-zero exit, or a failure line despite exit
 0), `TIMEOUT` (`--timeout`, default 1200 s per suite; only the process tree the runner started is stopped),
 `UNKNOWN` (exit 0 but no summary line it recognises: read the log) or `NOT RUN` (an input is missing:
-`--master` for the `test_ue423*` suites, `--project` for the HDR overlay test, a font for the letter sheets,
+the BD2 export for the `test_ue423*` suites (its `M_EffectBasic.uexp` under `NIAGARA_EXPORTS` or
+`tools/gameprofile.py`'s export root, or `--master`), `--project` for the HDR overlay test, a font for the letter sheets,
 the TS dossiers, a Python module or `node`). Full output is in `<work>/logs/<suite>.log`, every line in
 `<work>/summary.json`. `--only cascade,edit` picks suites by name, `--list` lists them, and `--port`
 (default 8931) is the in-game suites' port. Exit 0 means every selected suite passed, 1 any `FAIL`,
@@ -360,6 +397,184 @@ its browser as `--chrome`, else `N2E_CHROME`, else `C:/Program Files/Google/Chro
 Playwright's Chromium (a Linux cloud container has one; there it uses SwiftShader WebGL and `--no-sandbox`); only
 when none is there does the runner give `test_ingame.js` `--no-chrome`, which reports `SKIP`. The corpus `selftest`
 is not part of it.
+
+#### Kept-effects baseline
+
+The suites check pieces; none rebuilds the effects that are installed. `tools/effectjob/baseline.py` does: each
+entry of a kept list (`[{"name", "manifest"}]`, the manifests of the kept installs) is copied into the base folder
+and rebuilt there with `effectjob.py run` (the original task folder is not touched), every install spec of each
+variant (`<variant>/install/*.edit.json`, companions included) is built with `edit` as `install.py` stages it, and
+each stem is compared with its reference by bytes, `dump`, HDR sidecar and the resources its dump names:
+
+```bash
+python tools/effectjob/baseline.py run out/edits/kept-baseline-20261125/kept.json --out out/edits/<task>/base \
+    --against out/edits/kept-baseline-20261125/base     # without --against: the installed files
+```
+
+One line per stem: `SAME` (bytes identical), `SAME DUMP`, `CHANGED <n> dump line(s); resources`, `NO REFERENCE`,
+`NOT REBUILT` (preflight or build failed); `<base>/REPORT.md` has the first differing lines of each and
+`<variant>/stage/<stem>.diff.txt` the whole diff. Anything but `SAME` / `SAME DUMP` makes the run `BASELINE DIFFERS`
+and exits 1, `NO REFERENCE` included: a kept install that was renamed or retired is a failure, not a pass. So does
+`HEAD MOVED <entry>` (since 2026-11-30): each entry is rebuilt by a fresh `effectjob.py` that reads the tools from the
+checkout, so the run records the checkout's HEAD and its uncommitted changes under `src/`, `tools/`, `.claude/skills/`
+at the start, reads them again after every entry, and checks the commit effectjob recorded for each build
+(`job.json`, `build/*.argv.json`). An entry built with other tools fails the run, and so does one kept from an earlier
+`--only` run at another commit; `compare` flags entries off the commit most were built at. Another session switching
+the shared checkout an hour into a run built 21 of 28 entries on another branch, and that run passed. Run a baseline
+from a worktree nobody else switches, with the branch committed. Against
+the installed files, a variant's own effect is looked up at its dest, whatever the dest's file name; its companion
+beside it under its own name. `--only a,b` rebuilds some entries and keeps the others' results (their old lines count
+in the summary too). Before a tool change merges, every `CHANGED` must be one its branch
+predicted: the `tool-change` skill (`.claude/skills/tool-change/`) holds the steps, and its `checks.py` lists the
+suites and extra steps owed by the files a branch touches. Effects with no manifest (hand-edit chains) cannot be
+in the list; build-script installs of other games are not in it yet.
+
+**Main's reference** (since 2026-12-05). The installed reference is older than main: tool merges since changed kept
+effects, so against it a branch reads main's own changes as `CHANGED` too. Branches used to build a second baseline
+of main each (1 to 2 hours, often beside their own run); three did from one commit on 2026-12-05, and one compared
+with a branch base that missed five of main's merges. Now a build of main is shared: `out/edits/kept-baseline-main/
+references.txt` lists main's references (commit, `effects` or `measures`, base folder), `checks.py` names the one
+that stands for a branch's start (the nearest registered ancestor with nothing under its kind's paths changed on main
+since, test files aside, its `baseline.json` / `measures.json` on disk) as the `--against`, or prints the one command
+that builds it into `out/edits/kept-baseline-main/<commit>/base`. After a merge, `checks.py register effects
+out/edits/<task>/base` makes the merged branch's base main's reference; it refuses a base that is unfinished, has
+`HEAD MOVED` entries, was built with uncommitted changes, or was built before main changed those paths (unless
+`--why` gives the comparison that shows it stands), and the line keeps where it was built. A registered base stays
+until a newer reference stands. A merge that skips the register is caught on the next branch: while no reference
+stands for main's tip, `checks.py` prints `MAIN GAP` with the commits on main's first-parent line since the newest
+registered one that changed those paths, and a branch that owes that kind of baseline gets `REFUSED` and exit 1 (one
+that owes none is told). On 2026-12-06 four merges (bd2-srgbguard and three UE56-game merges: `tools/cascade/bd2.py`,
+`tools/effectjob/preflight.py`, `tools/niagara/build_niagara.py`) landed with no baseline and no register, `checks.py`
+said so in one line with exit 0, and later branches waited about 3 h for main's reference to be rebuilt.
+
+**Each entry against the files its build loads** (since 2026-12-07). A full run is about 1 h 40 min, and most tool
+changes reach a few entries. A rule per game or per builder would miss the builders' imports of each other:
+`build_niagara.py` imports `build_effekseer`, `cascade` and `efkauthor`, so a Cascade-builder change can change OT0
+and UE56-game Niagara effects. Instead, `baseline.py run` records what each entry's build really loads.
+`tools/effectjob/deps.py` puts `tools/effectjob/depsrec/` on PYTHONPATH with `N2E_DEPS_DIR` for each rebuild. Its
+`sitecustomize` adds an audit hook to every Python process of that build: effectjob, the builders and their Python
+children. The hook writes the repo files the process opened or imported, and the commands it launched, under `src/`,
+`tools/` and `.claude/skills/`. Each effect row of `baseline.json` gets `deps` (`files`, `complete`, `processes`).
+`complete` is false when a launched Python process left no record, for example one ended by `os._exit`. The file also
+gets `runner_deps`: the files of baseline.py's own process. The recorder only observes, and nothing a build writes
+changes. `checks.py` reads the recordings from main's standing reference:
+
+- `BASELINE: needed ... for N of M kept entries` prints the command with `--only` and one `BASELINE SCOPE` line per
+  entry, giving the touched files that reach it.
+- A touched build file that no recording names, such as a `.py` no kept build imports (`bd2measure.py`), gives
+  `BASELINE: not needed`.
+- Every entry runs for a change under `src/` (the dotnet tool is not recorded file by file) or to baseline.py's own
+  files.
+- An entry with an incomplete recording or none runs for any change.
+- An unrecorded non-Python file reaches the entries that loaded its folder. If no entry loaded that folder, it reaches
+  every entry, because what node or dotnet read is not recorded.
+- A file any recording names counts as a build path wherever it lies. `BUILD_PATHS` itself gained `tools/author/` and
+  `tools/efktool.py`, which three builders import and which owed no baseline before.
+- Main's reference also stands after main changed only files no kept build loads. `register` accepts such a base
+  without `--why`; 3 of the first 10 register lines needed one by hand.
+- A scoped base holds only some entries. After the merge, `baseline.py inherit <kept.json> --out <base>` makes it
+  whole: every entry it lacks is taken from the reference it compared against (stage folders hard-linked, build argv
+  records copied, the row marked `inherited_from` with that reference and the commit the entry was built at), and
+  REPORT.md lists those stems as `INHERITED`. It refuses, writing nothing, an entry whose recorded build files or
+  baseline.py's own changed between that commit and the base's, one with an incomplete recording, one not wholly
+  built in the reference, one the reference lacks, and a base built with uncommitted changes. Then `register` takes
+  it. `register` refuses an effects base that lacks kept entries and names the command: before 2026-12-08 nothing
+  stopped a scoped base from being registered, which would have left the missing entries out of every later scope,
+  and every merge of the 12-07 night ran all 37 entries (1.5 h each) to avoid it. A kept entry main's reference has no
+  row for (added to kept.json after it was built) runs for any change.
+- A reference built before recording records nothing, so every entry runs, as before, and `BASELINE SCOPE` says so.
+
+**Each entry against the functions its build runs** (since 2026-12-09). Most entries load the builders whole, so a
+fix inside one builder function reached every entry that imports the builder (`build_effekseer.py`: 37 of 38 kept
+entries in December). The recorder now also registers a `sys.monitoring` PY_START callback in every build process. It
+notes each code object once and turns itself off there, so each function costs one callback per process. `deps.py`
+sums the code objects per repo file as units: a function or method by its qualified name, with anything nested in one
+counted as that function (`f.<locals>.g` is `f`). `baseline.py` writes them to `<base>/<entry>/functions.json`, and
+the row's `deps.functions` says `complete` or `incomplete`. A process without `sys.monitoring` (Python before 3.12),
+or an incomplete file recording, makes it `incomplete`. `checks.py` compares each touched `.py` file at the branch's
+merge-base with the working tree by syntax tree (`deps.py_change`):
+
+- If only function bodies differ, the file is at **function level**. Of the entries that loaded it, it reaches those
+  whose recorded units include a changed function. `BASELINE SCOPE: <entry>: <file> (<functions>)` names them.
+- A change to docstrings, comments or layout only reaches no entry with a function record.
+- Anything outside function bodies keeps the **file level** rule above: module-level or class-level statements,
+  constants, imports, a def's signature, defaults or decorators, or a file that does not parse.
+- A def added or removed at module or class level (since 2026-12-10) is a unit like a changed one: an entry that
+  ran a removed def is reached, and an added one is reached through its callers, which changed with it. It keeps the
+  file rule when something could reach it by name. That is the case when the def is decorated, special, or a method
+  of a class with bases (it may override one), or shares its name with another binding of its scope. It is also the
+  case when its module looks names up by a computed key (`globals()[x]`, `getattr(sys.modules[...], x)`, or
+  `getattr(self, x)` for a method), or when its name appears as a string in its file or in any non-test file under
+  `tools/` or `.claude/skills` (`deps._added_or_removed`). Over the 32 past runs this left out 35 entries the file
+  rule ran, against 10 before, and missed nothing (out/edits/baseline-speed-20261210/replay-guarded.md).
+- An entry without a complete function record keeps the file rule. This includes every entry of a reference built
+  before 2026-12-09.
+
+The same rule decides whether main's reference stands over main's own changes (`main_reference`, `register`) and
+which entries `inherit` may take. `inherit` copies each taken entry's `functions.json` with it. Each row also records
+`seconds`, the entry's build time.
+
+**Fail fast** (since 2026-12-09). `baseline.py run` builds the entries cheapest first, by the seconds the `--against`
+base recorded. A base from before then has no `seconds`, so its time is read from the entry folder's creation to its
+newest stage file. skill I (`otm-*`) always comes last, ties keep the kept list's order, and REPORT.md and
+`baseline.json` keep the kept list's order. skill I is not the long one: in the 12-09 bases it took 9-10 min, the
+three Boost entries 35-60 min together, a UE 5.4 study skill 11-14 min, and the whole run 100-150 min. `--fail-fast --expect name,name/stem,...` stops after the first entry
+with a `CHANGED` stem `--expect` does not name, a `NOT REBUILT` stem, or `HEAD MOVED`, and prints `NOT RUN <entry>`
+for each entry left. `--expect` lists the entries or stems the branch's `## Predicted` says change. The run ends
+`BASELINE STOPPED at <entry>` (exit 1), and `baseline.json` gets `stopped` {at, reason, not_run}. `register` refuses a
+stopped base, and so does `inherit`: making it whole from the reference would hide the entries it never built. A later
+run that builds the `not_run` entries (`--only`) into the same folder clears the mark. A stopped run tells a branch
+early that its change broke something. The base a merge registers comes from a run that went through.
+
+**Parallel builds** (since 2026-12-10). `--jobs N` builds N entries at once. The default is a quarter of the CPU
+threads, at most 6; `--jobs 1` is the order above. One worker takes the cheapest entries first, so `--fail-fast` still
+hears early from them. The others take the longest first, so the run ends about when its longest entry does. When
+`--fail-fast` stops a parallel run, the builds still running are ended (this run's own processes and their children,
+`taskkill /T`) and listed `NOT RUN ... (ended while building)`. Their folders are removed. Each row records `jobs`.
+Under load an entry builds about 1.8x slower than alone. The full run took 146 min one at a time, 63 min at
+`--jobs 6` and 60 min at `--jobs 5` (out/edits/baseline-jobs-20261209). In those runs the four Boost entries waited
+for each other: their builds wrote model copies into their shared `--meshes` folder. Since 2026-12-10 the Cascade
+builders write those copies into the build's own folder (`Builder.derived`), and nothing waits. Several runs still
+never go at once: run one baseline at a time.
+
+The same list checks the measures the manifests read. `ot2measure.py game` writes the arguments that define a
+measure into it (`game_args`: system, store, exports, shader index, ground z, captures, moments, siblings; not
+`--out`), and `baseline.py measures` reruns every measure file of each kept manifest from them. A measure made
+before 2026-11-25 is rerun from the command line its `.log` starts with, or from `measure_args` given in the kept
+entry. It compares each result with the reference key by key (`suggested.args` by flag name), and flags a capture
+store that gained or lost captures since:
+
+```bash
+python tools/effectjob/baseline.py measures out/edits/kept-baseline-20261125/kept.json --out out/edits/<task>/base \
+    --against out/edits/kept-baseline-20261125/base
+```
+
+`<base>/MEASURES.md` and `measures.json` list `SAME` / `CHANGED` per measure, with the differing keys. ot2measure
+has no randomness: two runs of one measure are equal. So a `CHANGED` is the tool or the store, and an ot2measure
+change owes this run besides the effect baseline. The reference measures of 2026-11-25 are in
+`out/edits/kept-baseline-20261125/base/measures/`; 14 of the 19 differ from the stored files the manifests read,
+every one by a later ot2measure commit or new captures (`out/edits/measure-baseline-20261125/REPORT.md`).
+
+A change that only adds or changes a refusal or a warning in effectjob's preflight cannot alter what a build writes;
+the one thing it can break is a kept manifest being refused. For that, `baseline.py preflight` answers in seconds
+instead of the rebuild's hour or two (since 2026-11-30; five tool changes in two days had each paid the full run):
+
+```bash
+python tools/effectjob/baseline.py preflight out/edits/kept-baseline-20261125/kept.json \
+    --against <main's reference: the --against checks.py prints>
+```
+
+It builds and writes nothing. Each kept manifest goes through effectjob's preflight, and every build it would launch
+is compared with the command that base recorded (`<variant>/build/<build>.argv.json`: the builder's argv and
+`NIAGARA_FIELDS`; the variant folder, the task folder and the checkout's root are set aside, so a base built from a
+worktree compares). One line per manifest, or per build that differs: `PASS`, `REFUSED` (preflight's problems),
+`ARGV DIFFERS` (the first differing arguments, `--night 0 -> --night 1`; also a build the base has and the manifest no
+longer plans), `NO REFERENCE`; anything but `PASS` ends `PREFLIGHT DIFFERS` and exits 1. It does not see the builders
+or the combine, trim, widths and install steps, which run in `effectjob.py` from the loaded manifest. So it is enough
+only when the branch touches nothing under the build paths but `tools/effectjob/manifest.py`, `preflight.py` and
+their test (`checks.py` then prints it as a second `BASELINE:` line), and its prediction names the functions
+touched and says none is one a build reads (`load`, `builds`, `env`, `tool` and what they call). Anything else owes
+`run`.
 
 #### Test data for a cloud session
 
@@ -428,6 +643,11 @@ is used. Build outputs, caches, temporary files, fixtures and command transcript
 stay under `--work`; each invocation keeps a fresh `run-*` evidence folder.
 Run it twice with the same work path to check repeatability. NuGet access is
 needed on the first build. The corpus `selftest` above remains a separate check.
+
+The runner sets `DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=false`. Without it, the SDK's first run in each fresh `--work`
+added `<work>\cli-home\.dotnet\tools` to the Windows user PATH; `DOTNET_SKIP_FIRST_TIME_EXPERIENCE` does not stop
+that. By 2026-12-07, 38 such entries, all pointing at deleted folders, made up 4261 of the user PATH's 4914
+characters. On Windows, `runner user_path_untouched` fails a run that added an entry under its `--work`, and names it.
 
 The tool folders have their own unit tests (Pillow required), each keeping its
 files under `--work`:
@@ -589,7 +809,7 @@ the runtime, and the self-test already proves many grafts in one process stay
 byte-exact. Output is one directory per part holding the `.efkefc` and its own
 copy of the textures, plus `manifest.json`.
 
-**3. Render.** Play every part under the shipped 1.70e runtime in headless
+**3. Render.** Play every part under the shipped runtime (1.80.7 since 2026-11-27, 1.70e before) in headless
 Chrome and keep the brightest frame:
 
 ```bash
@@ -933,7 +1153,12 @@ or name. A random colour range (the dump shows `rgba([73..128], 0, [84..128], 25
 is written with `"DrawingValues/ColorAll/Easing/Start": {"min": [110, 0, 0, 255],
 "max": [255, 0, 0, 255]}`: four bytes each, ordered, 0..255. Keep the random
 range on one channel: Effekseer draws each channel independently, so a range
-across several can produce off-hue streaks. Decode the source with
+across several can produce off-hue streaks. For a random brightness at one hue,
+add `"space": "hsva"` and give the ends as the runtime's raw H, S, V bytes (H
+0..252 is a full turn, 42 per 60 degrees; the dump then shows `hsva(...)`):
+`{"min": [21, 255, 128, 255], "max": [21, 255, 255, 255], "space": "hsva"}` is
+an orange from half to full brightness. `"space": "rgba"` turns a slot back
+without converting its values; without `space` a slot keeps its own. Decode the source with
 `efkefc_dump.py` to find paths. Old files keep
 colour in legacy spots (`DrawingValues/Sprite/ColorAll`,
 `DrawingValues/Track/ColorCenter_*`); load migrates them, so read a no-op edit's
@@ -958,6 +1183,11 @@ absolute or relative to the spec, copied beside the output like other resources.
 The names are the material's shader parameter names, case-sensitive, not display
 labels. Unknown, ambiguous or wrong-kind names are refused. `dump` prints these
 same paths; `edit` reloads and compares every requested value after resource copying.
+
+A resource is copied beside the output only when the destination does not already hold the same bytes (length and hash,
+the clash check's test). Before 2026-12-08 the copy was skipped only when the two paths were equal as text, so an
+in-place edit from a worktree, whose source resolved through the `out/` junction while its output did not, copied a
+file onto itself and failed with IOException (skill H m35 2026-12-04, skill K r4 2026-12-02).
 
 An unknown key anywhere in a spec (`"ops"` for `"edits"`, `"sets"` for `"set"`,
 `"frm"` in a `shift`) is an error that names the key, where it is, and the keys
@@ -1214,7 +1444,11 @@ Lessons from building ten effects out of procedural models (crystal bursts
   `tools/install/install.py` does the whole checked install.
 - **Regenerating a texture under the same name** next to an earlier build makes
   the resource copier keep both (hash suffix) and the read-back fail; the
-  message now says so. Delete the stale copy or rename the texture.
+  message now says so. Delete the stale copy or rename the texture. In a folder
+  other effects share, the same-named file is theirs: `edit <spec> <out>
+  --shared-folder` (what `tools/install/install.py` passes there, since
+  2026-12-06) accepts the renamed copy when it holds the asked file's bytes and
+  prints a `SHARED:` line naming it.
 
 **Track facts behind that example** (1.70 runtime,
 `EffekseerRenderer.TrackRendererBase.h`): index 0 is the OLDEST point, so
@@ -1711,7 +1945,9 @@ keys outside 0..100, naming the node, curve, Timeline, Sampling and offending
 keys. For off-grid curves it also gives the largest difference between the
 authored curve (Effekseer's own `GetValue`, Bezier included) and what the
 runtime plays, at every integer curve unit; JSON adds intended/played values at
-each off-grid key, offsets, full key/handle data and unreadable files. Lint
+each off-grid key, offsets and unreadable files. Every curve has `KeyCount`; the
+full key/handle data (`Keys`) is there only for a curve with a finding, since the
+keys of every curve of a whole project made a 2 GB report (2026-11-29). Lint
 does not guess whether Percent keys were meant as frames.
 
 The played model is the runtime's, not a plain join of the samples, and it
@@ -1738,7 +1974,9 @@ in the catalogue marks the curve `pack`; otherwise it is `ours`. Key identity
 includes interpolation and handles, but not node/path names or random offsets.
 Signatures are cached by source path, size and UTC mtime in `lint-cache.json`
 beside the JSON report, or beside the catalogue when no JSON report is given.
-Changing either reader DLL invalidates the cache. Each effect loads in a fresh
+The cache keeps one section per reader set (the running DLL and the other build's, with their sizes and times), so
+the 1.70 and 1.8 builds no longer discard each other's cache; a rebuilt DLL starts a new section, and the four most
+recently used are kept (since 2026-12-10). Each effect loads in a fresh
 worker process; an unreadable file is retried with the other build when that
 DLL is available in the regular or `--artifacts-path` build layout. Build both
 versions first to enable that fallback. Unreadable files are listed, not fatal.
@@ -1839,6 +2077,22 @@ python -m http.server 8731 --bind 127.0.0.1
 
 Then open `http://127.0.0.1:8731/`. Drop any `.efkefc` plus its textures into
 that folder and edit the `SLOTS` list at the top of the script to point at it.
+
+**The harness runtime is 1.80.7 since 2026-11-27**: `effekseer.min.js` and
+`effekseer.wasm` are the files of `ASSEMBLER TEST PROJECT/js/libs`, byte for byte, so the
+harness, `tools/parts/render.js`, the contact sheet and `tools/parts/gamecam` without
+`--harness` play what the game plays, and 1.8-format files (the default for new work,
+§ Two builds) load. Under the 1.70e runtime it carried before, none of 10 sampled
+1810-format effects loaded (`load timed out` after 20 s each) and nothing said why.
+Before and after on 33 effects of the test project in the older formats (binary 15, 1500,
+1610, 1710; same seed, frames 10/30/60/120 at 320 px): all load under both; 18 give
+identical frames, 10 differ by less than 1/255 on average, 5 by more (at most 3.8/255 on
+one frame, lit pixels within 3 %): the same shapes with particles in other places, which
+is 1.80.7's turbulence and curve playback (above, § Two builds), not a fault
+(`out/edits/efkdump-reader-20261127/harness/`, `compare.json`,
+`differ-side-by-side.png`). `index.html` and `verify.html` give the same lit-pixel counts
+for both control effects under either runtime. The 1.70e files are in git history
+(`c3db35bc1`); pass `--harness <folder>` to play under another runtime.
 
 **BackDistortion and refraction materials.** Both pages and the gamecam page
 (`tools/parts/gamecam/batch.html`) create their WebGL canvas the way the game
@@ -1963,18 +2217,36 @@ flat image of its average colour to see whether it matters; a `--sub` of an `.ef
 its materials, textures and models still load from the project folder, so preview a rebuilt effect through
 `--map` / `preview.py capture --efk`: a job fails when an effect resource it asks for is not found, naming it in
 `missingEffectFiles`, since the layer draws without it and the engine reports nothing. Spark isolates of a study effect
-whose material had a new hashed name read 0.006 of the game that way, 2026-11-18), and
+whose material had a new hashed name read 0.006 of the game that way, 2026-11-18; a job also fails when a shader the
+page builds does not compile or link, naming it in `shaderErrors` with the GL log's ERROR line and the source line it
+points at: a failed Effekseer material prints nothing and draws its sprites as flat coloured quads, 2026-11-24), and
 `--override /js/reactor_plugins.js=<file>` replaces any served file (for example
 to run with and without a plugin). From Git Bash, run it with `MSYS_NO_PATHCONV=1`:
 MSYS rewrites an argument that starts with `/` into a Windows path, so the override
-key never matches and the run silently uses the project's own file (a test with an
-empty `reactor_core.js` still played normally). Confirm an override took effect,
-for example with a `console.warn` marker that shows in the results line's `console`.
+key never matches and the run used the project's own file (a test with an
+empty `reactor_core.js` still played normally; an overlay fix compared with itself in
+six captures, 2026-12-03). Since 2026-12-03 `run.js` refuses that before the first job
+(exit 2: a key that does not start with `/` or holds a drive letter, or a missing file),
+and a job fails when the page never asked for one of its overrides; the results list
+`servedOverrides` and `unusedOverrides`.
 A marker at the top of an engine script is logged before the tool's console hook
 exists; put it in a function that runs during the battle. `--prepare "<js>"` runs after the new game
 is set up and before the battle scene is created, in memory only. For example,
 `$dataSkills[$gameParty.leader().attackSkillId()].animationId = 319;` makes the
 party's attack use an animation. A jobs file sets any of these per job.
+
+**Battle backdrop (`--backdrop <image>`, `--backdrop-clean`).** Distortion/refraction effects only show over a
+detailed backdrop (shifting a flat colour looks unchanged), and the test project's dark 3D battle hides them. A battle
+whose 3D map shows through never requests battlebacks (`ASSEMBLER TEST PROJECT`), so `--override /img/battlebacks2/...`
+fails as never requested. `--backdrop <image>` (jobs file `"backdrop"`) serves `<image>` in memory at
+`/img/pictures/N2E_BG.png` and wraps `Spriteset_Battle.prototype.createLowerLayer` to place
+`Sprite(ImageManager.loadPicture("N2E_BG"))` directly under `this._battleField`, scaled from its own size to
+`Graphics.width` × `Graphics.height`; it fails the job via `unusedOverrides` if the picture was never served.
+`--backdrop-clean` (jobs file `"backdropClean"`) additionally hides battlers (`Sprite_Battler.update`) and the battle
+window layer (`Scene_Battle.update` -> `_windowLayer.visible = false`) for clean coordinate-grid or refraction
+measurements. `preview.py capture --backdrop <image>` / `--backdrop-clean` passes both flags on and skips the
+lost-backdrop check so dark or synthetic backdrops are not retaken. No project file is touched.
+
 Results go to `<out>/results.jsonl`; each line also carries the console's
 warnings and errors, the battle start time and the preload plugin's record.
 
@@ -2071,13 +2343,33 @@ appends the animation to `data/Animations.json` in the file's own one-entry-per-
 format, re-reading the file just before writing and refusing if another session
 changed it meanwhile, and with `--ingame` plays it twice in a real battle with
 `tools/ingame/run.js`, once uncovered and, when the project has
-`js/plugins/ReactorEffectPreload.js`, once more with `--preload-id`, printing both freezes. A regenerated texture that clashes with a stale same-named
-copy in the project fails the read-back with an explanation. The same happens to `.efkmat` files rebuilt in a new
-task folder: each embeds its build's texture folder (and a header id and chunk sizes that follow from it), so a
-same-code material differs in bytes from the copy an earlier install put in a shared folder. When that copy is still
-in use, point the spec's material paths at the earlier build's byte-identical files after checking the code matches
-(`out/edits/hdr-companion-20261031/scratch/install_spec_reuse.py`). `--tool` picks the
+`js/plugins/ReactorEffectPreload.js`, once more with `--preload-id`, printing both freezes. `--tool` picks the
 `Niagara2Efk.dll`. Its test: `python tools/install/test_install.py --work out/tests/install`.
+
+**Resources against the folder they go into (since 2026-12-06).** The resource copier never overwrites a different
+file of the same name: it saves this build's as `<stem>_<6 hex><ext>`. Before anything reaches the project, the
+install compares every resource the staged build wrote with the destination folder (step 2c):
+- a same-named different file that no other effect in the folder reads (the effect being replaced does not count) is
+  a stale copy, from an earlier install of a regenerated texture: refused, naming it. Delete it or give the new file
+  its own name;
+- one that another effect reads is that effect's (variants sharing one folder). The install stages again beside
+  copies of those files and their renamed siblings with `edit --shared-folder`, so the staged build makes the copier's
+  exact choices; its read-back accepts a renamed copy that holds the asked file's bytes (a `SHARED:` line names it).
+  The install is refused when that build would rewrite a renamed copy another effect reads: the copier names a renamed
+  copy after its source path, so a resource changed and rebuilt from the same path lands on the earlier copy.
+
+Which effects read a file is found from the UTF-16 resource paths saved in the folder's `.efkefc` files. `.efkmat`
+files rebuilt in a new task folder take the same path: each embeds its build's texture folder (and a header id and
+chunk sizes that follow from it), so a same-code material differs in bytes from the copy an earlier install put in a
+shared folder. To keep one shared copy instead, point the spec's material paths at the earlier build's byte-identical
+files after checking the code matches (`out/edits/hdr-companion-20261031/scratch/install_spec_reuse.py`).
+
+**A failed install leaves the project as it was (since 2026-12-06).** Building into the project, writing the HDR
+sidecar and the animation entry are one step. The files the staged build says the install writes are backed up in
+`--work` when they already exist; on any failure (read-back, byte compare, a pre-existing file the build changed, the
+animation entry) the new ones are removed and the backed-up ones restored, and the `INSTALL FAIL` line ends with
+`nothing of this install is left in the project`. Before, a read-back failure at that step left the effect and its
+resources in the project (skill N u10 into `Edited/UnityFx/`: 36 files).
 
 **Retiring old rounds.** `tools/install/retire.py` takes installed animations out again, reversibly:
 
@@ -2087,8 +2379,10 @@ python tools/install/retire.py --project "../ASSEMBLER TEST PROJECT" --ids 881 8
 python tools/install/retire.py --project "../ASSEMBLER TEST PROJECT" --restore out/retired/<project>/<stamp>/retired.json --apply
 ```
 
-It refuses an id that a skill, item or weapon (`animationId`) or a Show Animation / Show Battle Animation command
-(212/337 in troops, common events and maps) still uses. It blanks each slot in place as the editor leaves a cleared one,
+It refuses an id that a skill, item or weapon (`animationId`), a Show Animation / Show Battle Animation command
+(212/337 in troops, common events and maps) or an `animationId` key in any other data file still uses (plugin data:
+ASSEMBLER TEST PROJECT's `ActionSequences.json` named 13 installed ids the check missed until 2026-12-08), and refuses
+when a data file does not parse. It blanks each slot in place as the editor leaves a cleared one,
 so no other animation is renumbered, with the same re-read and line-format checks as the install. It also moves the
 effect file (and an HDR sidecar) to `out/retired/<project>/<stamp>/effects/...`, unless an animation that stays plays
 the same file or a remaining HDR sidecar names it as its fallback twin or companion (then only the slot is blanked;
@@ -2098,6 +2392,29 @@ effects in the folder read them, and neither a file's name nor its date says who
 entries and the moved paths, and `--restore` puts both back, as long as the slots are still blank. A range runs over
 every id in it, so read the plan's names before `--apply`. First use: a Unity study effect, 2026-10-29 (15 rounds retired,
 884 and 1000 kept).
+
+**A final round.** The test project (ASSEMBLER TEST PROJECT) holds every round; a round the user calls final also goes
+into the draft game project (REACTOR DRAFT PROJECT) and into the effects backup on F:, which the user opens in the
+editor (user, 2026-12-08). `tools/install/final.py` does both from the round's animations in the test project:
+
+```bash
+python tools/install/final.py --ids 1973 1974 --game OT2 --folder MyEffect            # the plan only
+python tools/install/final.py --ids 1973 1974 --game OT2 --folder MyEffect --apply
+```
+
+It takes each animation's effect, the HDR sidecar beside it, the graded twin and companion the sidecar names (an HDR
+effect whose twin is not among `--ids` is refused), and every texture, model, material, curve and sound those effects
+name (their saved UTF-16 relative paths), so files of other rounds in a shared folder stay behind. Into the draft
+project they go at the same path under `effects/`, each animation copied whole (name, scale, offsets, `alignBottom`,
+timings, sounds, flashes) into a new slot after the last, twins first; an animation the draft already has for that
+effect is kept, so a rerun adds nothing. The draft's `Animations.json` is JSON indented by 2, not one entry per line
+as the test project's is: the tool keeps whichever format it finds and refuses one it cannot reproduce exactly. Into
+the backup they go as `<export>/<game>/<folder>/`, effects directly and resources in the folders they name, with a
+README.txt of file, test id and draft id (a README.txt it did not write is left alone). A file already there that
+differs (another round of the same name) is refused, as is an HDR effect in a project without
+`js/reactor_hdr_overlay.js`. Every copy is read back against the source; a failure removes what the run made, and
+each run that writes is recorded in `out/final/finals.jsonl`. Before 2026-12-08 each session made the F: copy with
+its own script, and none reached the draft project.
 
 **No empty frames: an effect ends right after its last drawn frame.** An installed effect should not draw nothing
 for a stretch at its end (or begin with frames where nothing is drawn), and its `endFrame` should be that end, not a
@@ -2134,7 +2451,132 @@ the copy and build from there (`out/edits/ot2-unsquash-normals-20261115/scratch/
 builds with the 1.70 tool unless `--tool` names the 1.8 one. A source saved by the 1.8 tool needs that (`saved by an
 Effekseer newer than 1.70`).
 
+## Perspective pass for a finished round
+
+`tools/effectjob/perspective.py` (2026-11-30) redraws a finished, installed round with the source game's perspective,
+as one step after the round is done. RPG Reactor draws a battle effect from a camera 10.83 units in front of it, on its
+axis, with a ~100 degree vertical view; the games film from 20-50 m with a narrow lens. An effect wider than the
+camera's distance puts the camera inside it. BD2 skill A's rock ring is ~27 units across at 0.0225 units per cm, so
+our installs looked down into the ring and onto its molten floor, which the game never shows. A manifest build gets the
+cure from `install.depth_scale` (§ Effect manifest and ledger); the BD2 rounds since skill A r3 were built with none.
+
+```bash
+python tools/effectjob/perspective.py "<project>/effects/Edited/BD2/SkillA-r8" --name SkillA-r8p \
+    --out out/edits/<task>/SkillA-r8p --measure out/edits/bd2measure-20261129/measure/SkillA.json \
+    --units-per-cm 0.0225 --project "<project>" --anim 1937 [--tilt 5] [--spin 30] [--hide gound_glow] \n    [--light shock=2.78]
+```
+
+- **What it reads.** Every `.efkefc` in the folder: the HDR effect, and the graded twin and companion its sidecar
+  names, or a lone effect. It works on a copy (`<out>/src/`) and never writes into the project.
+- **The two values.** The depth and the animation scale come from the game measure's `suggested.install`
+  (`bd2measure.py game` / `ot2measure.py game`: "install at builder scale 1: animation scale N, Root depth scale D").
+  The scale is for the builder's 0.025 units per cm, so the tool converts it to the build's `--units-per-cm` (BD2
+  builds are `--scale 0.9`: 121 becomes 134). The depth does not change with the units. `--scale` / `--depth` may differ
+  from the measure only with `--override-reason`; without a measure all three are required, and the report says
+  `WARNING: no game measure`.
+- **Each file, the same way**, so the three keep one node layout and one seed set:
+  1. A pre-stage `edit` of the copy. `--hide NAME` sets IsRendered false on every node of that name (it still runs).
+     `--tilt` adds to the Root's fixed X, `--spin` to the Turn node's fixed Y. The file materials that read world space
+     are rewritten (below).
+  2. effectjob's own `_depth_squash`: a host with Scale (1, 1, depth) above the Root, `widths.py` and `camoffset.py`.
+     This is what a manifest's `install.depth_scale` writes.
+  3. `edit` into `<out>/<name>-<role>.efkefc`, VERIFY required. Then `lint --strict --catalogue`, hlslcheck and traps.py
+     on its materials, the rendering-node count against the 1024 cap, and `<stem>.diff.txt`: the dump against the
+     source, with the host taken out.
+- **Output.** The sidecar is copied with `fallback` / `companion` renamed. Notes go to `<stem>.widths.txt` and the
+  summary to `perspective.txt`, ending `PERSPECTIVE OK` or `FAILED`. The install commands are printed and not run:
+  twin, companion `--no-animation`, then HDR, with `--tool` and the new `--scale`.
+- **Materials.** Effekseer gives a material the squashed world. worldNormal, worldTangent and worldBinormal are the
+  transform times the mesh's vectors, so they bend away from the camera axis. A Fixed sprite's normal is its node's
+  Z axis and bends the same way. A Billboard's normal faces the camera and is untouched (EffekseerRenderer
+  SpriteRendererBase). worldPos has z x depth, and every position is x the animation scale. The game has no squash, so
+  each read is taken back to the unsquashed world, as ot2port's `--depth-scale` does for OT2:
+  - the BD2 lit port's basis (`bdN` / `bdT` / `bdB`): z / depth, normalised;
+  - `normalize(pixelNormalDir)` and the camera vector `cameraPosition.xyz - worldPos`: z / depth. The camera sits on
+    the effect's axis, so this is the view vector of the game's farther camera;
+  - a ground fade's height (`gndH = ((worldPos.y * A + worldPos.z * B) - (C))`, the BD2 ground fade): A / k and
+    B / (k depth), with k = new scale / installed scale. Every point then measures the same height as before.
+  Any other world-space read prints `MATERIAL WORLD SPACE LEFT SQUASHED` and keeps its material. A rewritten material
+  is a new file, `<stem>_pp<hash>.efkmat`, with a new GUID.
+- **Spin with `--spin`, not the animation's rotation field.** Effekseer applies the handle's rotation outside the host,
+  so a rotation turns the squashed shape. The handle that would spin it, (Root S)^-1 Ry (Root S), is not a rotation.
+  No field value comes within 0.10-0.43 of the ring's width at 45, 90 and 180 degrees (skill A, skill B:
+  `out/edits/perspective-pass-20261130/rotation_squash.txt`).
+- **Ground layers the game's terrain hides** are the user's choice per effect, with `--hide`. The tool adds no new
+  fade: the plane's height must be measured per effect. skill B's fire moved from 0.29 to 1.02 of the game between
+  planes 0 and 5 cm under (out/edits/bd2-skillb-groundfade-20261130). A fade already in the round is kept in place
+  by the material rewrite.
+- **Re-tune the light after the pass.** Layer light factors fitted without the squash were fitted to the camera-inside
+  view, where ground layers fill far more of the screen than the game shows. After the pass, skill A r8 read 0.23 of
+  the game (was 0.60) and skill B r8 0.44 (was 0.99); skill A's shock and ground_shock isolates read about a third
+  of their fit. Measure the pass's own captures (`bd2measure.py ours` at the new `--install-scale`) and re-fit per layer
+  before installing a round made from it. `--light NAME=F` does the re-fit in the same run: on the HDR effect only
+  (the light fit is made on the HDR draw, as r8's was), each node named NAME draws through a copy of its file material
+  whose code ends `emissive = emissive * F;`. That is not held to the 255 ceiling of the node's colour keys
+  (skill A's ground_shock R is 255 already). A layer without a file material is refused. Isolates for the fit:
+  `--hide` every other drawn name (`out/edits/perspective-pass-20261130/scratch/isolates.py`).
+- **Layouts and refusals** (2026-12-01, from a 45-effect inventory):
+  - The tilted node is found by structure: the first node with a fixed X rotation under the system root (skill C
+    tilts its Turn).
+  - A file whose node 0 is an empty placeholder over hosts (effectjob's combined layout: skill D, skill G) is
+    squashed on each host in place. Its uniform or mirrored scale is kept: (0.345, 0.345, -0.345) -> (0.345, 0.345,
+    -0.034).
+  - Refused, with the node and placement named: a squash the file already carries above the tilt, the pass done
+    before (OT0 `-dz` rounds, skill C r10), and a squash on the tilted node itself whose X and Y differ.
+  - **A squash on the tilted node itself is lifted** (2026-12-02). skill E r5 carries the old Cascade placement, Root
+    Scale (1, 1, 0.204) under its 12 / 13 degree tilt: S x R x T puts it before the tilt, so it flattened the rings.
+    The pre-stage edit sets that Z back to X (sign kept) and the pass squashes on its host above the tilt; the report
+    prints `SQUASH LIFTED <file>: node ...`.
+  - **The node cap is counted as the runtime counts it**: rendering nodes, lint's rule (a node that draws, sounds or
+    has GPU particles, and every ancestor of one), not all nodes. One TS study effect has 1024 nodes, 1023 rendering (its
+    967 zero-size `*_pad_*` placeholders keep other nodes' randoms), and passes: a combined layout adds no node. Before
+    the build the pass refuses a file whose count plus its own host passes 1024, naming how many drawn nodes to hide.
+    After the build a file over 1024 fails with a `LIMIT <stem>` line: the count, what the pass added (widths.py
+    holders) and the largest drawn layers to `--hide`.
+  - **Sprites keep full width on a moving offset.** widths.py's holder (the node keeps its spawning and offset and
+    stops drawing; a copy under it, born with it, at offset 0 and NotBind, draws the particle) takes LocationFCurve and
+    Easing offsets as well as PVA: they are functions of the shared age. It takes DirectionalBillboard sprites too: their
+    up axis is the global position delta (Effekseer `Instance.cpp`), which the bound copy shares. skill G went from
+    312 / 393 `WIDTH LEFT NARROW` notes per file to 0; each held sprite adds a node. Zero-size sprites get no op or note.
+  - `--edits FILE` applies `edit` ops addressed by node name to every file of the round (skill A r9p's uncapped
+    ring sizes and young-disk fade).
+- Demonstrated on skill A r8 and skill B r8: `out/edits/perspective-pass-20261130/REPORT.md`.
+
+### Checking a round's layer sizes against its source build
+
+`tools/effectjob/sizes.py` compares every drawn layer's scale (its own `ScalingValues` times every ancestor's, down
+to the first NotBind) with the same layer, by name and occurrence, in the build a round descends from:
+
+```bash
+python tools/effectjob/sizes.py check <round>.efkefc --reference <build>.efkefc [--allow NAME=REASON]
+python tools/effectjob/sizes.py restore <round>.efkefc --reference <build>.efkefc     --layers Sky_Beam_bg,org_TSUCHI_Kaze --name <stem> --out <spec>.edit.json
+```
+
+- The reference's `RESIZED` notes (`<stem>.notes.txt` beside it, or `--notes`) give the cap the builder took off a
+  layer, so `check` measures each layer against its **source** size: a layer still at its cap prints
+  `SIZE CAPPED ... xF` and passes; a layer more than 15% (`--tolerance`) from its source prints
+  `SIZE DRIFT <name> (<path>): drawn xR of the source size (X.. Y.. Z..)` and the command exits 1. A deliberate
+  resize passes with `--allow NAME=REASON` (`SIZE ALLOWED`). The ratios are normalised by the file's median ratio,
+  so a whole-effect scale or a depth squash on `_host` cancels.
+- A layer that is NotBind in the round but inherits in the reference (widths.py's `WIDTH FIX` sprites, which carry
+  the animation scale in their own size) is `SIZE NOT COMPARED`, counted, not judged.
+- `restore` writes an `edit` spec that scales each named node (a layer or a holder) by the inverse of the drift of
+  the drawn layers under it; it refuses a node whose layers drift by different amounts, and run again on its own
+  output it writes x1.000. Build the spec with `edit` as usual.
+- `perspective.py --edits` refuses ops that set `ScalingValues/...` unless it is given `--size-reference <build>`
+  (then each final file gets the check and a drift fails the round) or `--size-check-skip REASON`.
+- Why: skill A r10 (2026-12-02) undid the builder's caps from the 11-11 build's notes on r8 files that already
+  had them undone (Sky_Beam) or compensated by a holder (Kaze x1.7), so the beam drew 2.3x and the Kaze swirls 1.7x
+  of the game through r12 (`out/edits/bd2-skilla-shadow-20261205/REPORT.md`).
+
 ## HDR effect overlay
+
+Runtime 20261203.2 adds `bloom.downsample` (`"low"`, the default, or `"high"`): with `"high"` every bloom downsample
+averages a 4x4 box of its source and the first level's setup a 1-2-1 tent, so light is averaged before the bloom
+threshold as OT2 does (its downsample 0874dff9 before setup ae347353). With the default the overlay thresholds raw
+pixels, and thin bright rays bloomed into thick bands (skill H: 9,594 red-clipped pixels against the game's 687;
+`out/edits/skillh-footage-20261203/REPORT.md`). OT2 sidecars carry `"high"` since 2026-12-03; other games' builders
+leave it out until their bloom chain is checked. Older runtimes ignore the key, and `tools/install` warns on them.
 
 Runtime 20261031.2 adds `bloom.intensityKeys` (`[[frame, intensity], ...]`) to the sidecar: the bloom intensity on
 the effect's own clock (60 frames a second at speed 100, slowed with battle slow motion), straight lines between keys
@@ -2146,7 +2588,7 @@ with `companionOccludes` (boolean, default true). It draws solid bodies under
 the HDR light, sharing the HDR effect's node tree, random seed, clock and
 transforms. Install the twin, then the companion, then the HDR effect, all in
 one folder. `--offset-x` / `--offset-y` set the animation's screen offsets (new animations, or with `--replace` /
-`--id`), as `--display-type` sets its type (a UE 4.23 study effect: `--display-type 2 --offset-y 130`). Install companions
+`--id`), as `--display-type` sets its type (BD2 skill C r7: `--display-type 2 --offset-y 130`). Install companions
 using `tools/install/install.py --no-animation`
 to leave `Animations.json` byte-identical. Companion names have no `.efkefc`
 extension and resolve like `fallback`; a companion cannot be HDR itself or
@@ -2230,6 +2672,7 @@ only exposed light above 20 blooms) are read from the display capture's bloom se
 and tonemap cbuffers. `--ot2port-bloom-setting standard|holy-light|high-threshold` overrides that. A capture matching none
 of them stops the build before it starts. `--ot2port-hdr-radius R` sets
 `bloom.radiusScale` (default 2.4): the effect's size on RPG Reactor's view over its size on the game's.
+`bloom.downsample` is `"high"` (OT2 averages before its threshold; § HDR effect overlay).
 `--ot2port-hdr-bloom I` sets `bloom.intensity` (default 1, the game's; one beam skill needed 0.5 against eight
 captures and the footage, so measure it per effect). **The grade ends in the display the user sees** (since
 2026-11-12): a capture's stored final image is not what the game shows on screen or in recorded footage, which is
@@ -2258,12 +2701,17 @@ light-weighted per capture. The overlay has no vignette, so a build whose light 
 effect's light and its bloom, as the game blooms before its vignette; the backdrop is not scaled. `ot2measure.py game`
 measures V (below). Light ratios against the captures (`ot2measure.py ours`) stay before the vignette, so their target
 is still 1.0. The graded twin has no vignette yet.
+`--ot2port-hdr-gain K` (> 0, default 1, 2026-11-23) multiplies that light by K more, `(hdr * V * K + bk)`, noted in the
+sidecar's `note`. It carries an exposure fitted by eye, not a measure: skill J's night x8, fitted to the user's night
+footage on 1387 with no vignette (ot2-toolfix-20261112), is `--ot2port-hdr-gain 14.625` beside the measured vignette 0.547.
 The default fallback is the build name without `-hdr`, or `<name>-ldr` when no suffix was present; edit the sidecar
 when naming the installed pair differently. `effectjob` accepts `"hdr": true` at manifest, system, or build level for
 `"builder": "cascade-port"`; the checker verifies the sidecar and absence of per-material grades. Combining requires
 every subsystem to be HDR with the same grade/bloom; the combined fallback defaults to `<combined name without -hdr>-ldr`.
 `"hdr_companion": true` (any scope; HDR variants only) adds `--hdr-companion <build>-companion` to every build: the
-layers that only darken (§ Building a Cascade effect) draw in an ordinary companion. The runner combines the builds'
+layers that only darken (§ Building a Cascade effect) draw in an ordinary companion. It works for `"builder":
+"cascade-ts"` too (since 2026-12-08): the TS kit's sidecar then names the companion, and the HDR variant's `args` give
+`--companion-occlusion` (translucent layers drawn black at their opacity) and `--companion-occludes` when wanted. The runner combines the builds'
 companions under the same hosts as the HDR effect into `<combined name without -hdr>-companion`, names it in the final
 sidecar, and lints and hlslchecks it (`COMPANION PASS` line). Install the twin, then the companion with
 `--no-animation`, then the HDR effect, all in one folder.
@@ -2323,6 +2771,18 @@ python tools/niagara/ot0_bloom.py --store "<capture folder>/rdcdigest" --out out
 It reads the digest only (no replay): the setup pass's threshold and the six Gaussian passes' filter weights, as above.
 It exits 1 when the store's captures disagree (pick the battle's with `--capture`). The `HDR SUMMARY` line names the
 bloom file, or says the default was used.
+
+**The game's tonemap vignette and scene tint go in the sidecar grade.** UE 5.4's tonemap multiplies the scene and its
+bloom by the vignette mask, and the scene light by the battle's SceneColorTint; the overlay has neither. With
+`--niagara-hdr`, `--niagara-hdr-vignette V` (0 < V <= 1, default 1: none) makes the sidecar's grade take the effect's
+light with its bloom x V, after the bloom as in the game. `--niagara-hdr-tint R,G,B` (linear, each in (0, 1]) takes it
+x the tint, and the bloom with it: the game leaves its bloom untinted, but the overlay grades light and bloom summed, so
+a halo where bloom outweighs the light is up to 1 - tint off. Neither touches the backdrop or the graded twin, and the
+`.efkefc` is the same with or without them: only the sidecar changes (`vignette`, `tint`, `note`). OT0 measures V per
+effect, light-weighted over its own draws (an effect reaches the screen at 0.68-0.90 of its light), and the tint per
+battle: (1, 0.957, 0.85) in one battle map, (1, 0.968, 0.786) in another, neutral elsewhere
+(`out/edits/ot0-step1-20261206/REPORT.md` §4-5). Both need `--niagara-hdr`; UE56-game takes its vignette and ColorScale0
+from `--ue56-display` instead. First round on them: `out/edits/ot0-hdrvig-20261208` (four sidecars).
 
 Coverage is implemented as an optional composite `display(hdr) + scene * (1 - alpha)`, but **screen blending is the
 default**. In the shipped RPGReactor runtime, an additive fixture used
@@ -2389,7 +2849,7 @@ compile their materials behind the transition; `hdrTwins` off saves the twin's s
 `run.js`'s `freeze` figure missed that stall in half the old runs: the companion's load sometimes lands a few frames
 after the effect has started, where only `longTasksMs` and `frameMs.max` show it, so read those for an HDR effect.
 With Git Bash, pass `--override /js/plugins/...=file` under `MSYS_NO_PATHCONV=1`, or the leading `/` is rewritten into
-a Windows path and the override silently serves nothing.
+a Windows path (`run.js` then stops with exit 2).
 
 Install: copy it into a project's `js/plugins/` and add an entry to `$plugins` in
 `js/reactor_plugins.js` (`"name": "ReactorEffectPreload", "status": true`, plus
@@ -2633,6 +3093,23 @@ mesh-space bind positions; joint transforms are metadata, not applied motion.
 `--bake` (animated models baked to multi-frame v5) is not implemented yet and
 refuses. Height/displacement, FBX, and OBJ are outside scope.
 
+**FModel's byte normals lose their bias on import (since 2026-12-05).** UE 4.20+ stores a mesh normal and tangent as
+signed bytes s (the GPU reads s/127, so a source 0 is 0.000); FModel (CUE4Parse) flips the sign bit and reads
+(s + 128)/127.5 - 1 = s/127.5 + 1/255, then renormalizes. Every component of every export carries +1/255: a source 0
+reads 0.0039-0.0040, and UE's BasicShapes cube reads its +1 tangent as 1.000 and its -1 as -0.992. Effekseer turns a
+model particle's normal by the plain model matrix (`EffekseerMaterialCompiler/GLSLGenerator/ShaderGenerator.cpp`,
+`normalize(mat3(ModelMatrix) * a_Normal)`), so a stretched mesh multiplies the 0.0039 by its axis ratio: BD2 skill F's
+pillar (S_cylinder_14 at 0.07 x 9.6 x 0.07) tilted its normals about 28 deg and its fresnel drew at about 0.3 of the game
+(out/edits/bd2-skillf-20261205). meshimport now takes 1/255 off every provided normal and tangent component of a
+primitive that shows the byte signature (at least one component near 0, and every component within 0.011 of 0 on the
+0.0036-0.0043 band: an exact 0 or a value between byte steps is a float mesh, left as it is), renormalizes, and sets
+the tangent sign to +-1. Over the 1247 exported GLBs of BD2, OT2, OT0, TS, UE56-game and UE54-game, 1246 primitives show the
+signature and 11 cannot be told (no component near 0; left as they are). After the correction every near-zero component
+lands exactly on 0, 1/127 or 2/127. The largest turn at unit scale is 0.39 deg. The import record's sections say
+`normal_byte_bias` per primitive. `--keep-normal-bias` writes the old model, float for float. Builds read models
+imported earlier (manifest `inputs.meshes`), so an installed effect picks up the fix only when its meshes are imported
+again (out/edits/meshimport-normalbias-20261205 lists which installs tilt by how much).
+
 `--diameter` defaults to 2, measured on the longest dimension. `--scale S` multiplies source units by S instead (a GLB in metres at 0.025 units per cm is `--scale 2.5`), and `--keep-origin` keeps the source pivot instead of centring on the bounds: a game mesh that grows from its base (a twist column) must keep it. `--uv2-centre CM_PER_UNIT` (40 at `--scale 2.5`) writes an Effekseer 1.8 model (version 6; the 1.70 runtime reads up to 5) whose UV2 holds each vertex's offset from the origin in Unreal cm, as (|x|, |(y, z)|) in Unreal axes: a material then measures the distance to the particle's centre from it and the particle's size, which Effekseer gives no model's pixel stage. The builder's pre-rotation and bent-normal copies take these models too and recompute UV2 after turning them. Select body
 materials with `--fit-sections A,B` to exclude fragments from the fit.
 `--lod low.glb` uses that geometry with the main GLB's center and scale.
@@ -2811,8 +3288,8 @@ input, or a refused output folder (nothing is written). Tests:
 `tools/unity/` is the Unity front end: it reads particle prefabs (Shuriken `ParticleSystem`) from a Unity game and
 writes per-prefab summaries in the inspector's units, the counterpart of `tools/niagara/niagara_summary.py`. It is
 built for Studio's games (Unity game A on Unity 2020.3.48f1, Unity game B on
-6000.0.64f1, per the Studio modding wiki) but knows no game: field names are Unity's own. No Effekseer builder
-exists yet (see the end of this section).
+6000.0.64f1, per the Studio modding wiki) but knows no game: field names are Unity's own. `build_effekseer.py` builds an
+Effekseer effect from the summaries (§ Building a Unity effect, at the end of this section).
 
 ```bash
 # Unity game B: which blueprints use which FX prefab (stream-reads the modding template, never unpacks it)
@@ -2857,7 +3334,11 @@ python tools/unity/test_unity.py --work out/tests/unity
   `--export-textures`/`--export-meshes` save those as PNG/OBJ instead. An OBJ is UnityPy's export with X negated
   (positions and normals; Unity is left-handed): negate x and nx back before using a mesh in Unity coordinates (an
   emitter mesh's normals otherwise point the mirrored way; a Unity study effect's blades flew against their orbit). Its first
-  line and the record's `obj_mirror: "x"` say so. References name the files inside other
+  line and the record's `obj_mirror: "x"` say so. Since 2026-12-06 the mesh's vertex colours follow the faces as
+  `#vc r g b a` lines (0..1, one per `v` line), or one `# unity_dump vertex colours: none` line, and the record's
+  `vertex_colours` says which. Unity multiplies them into the particle colour, and most Studio FX meshes fade their
+  edges that way (skill N's shockwaves, hit wave and `*_AlphaEdge` discs have up to 20 of 21 vertices at alpha 0).
+  An OBJ dumped before then has neither line: dump it again before building from it. References name the files inside other
   bundles (`CAB-<hash>`), not bundle file names. So `--bundles <folder>` first reads every bundle's directory from
   its header (nothing decompressed but that small block; checked against UnityPy on real bundles and on every
   header layout: blocks info after the header or at the end, LZ4/LZMA/none, 16-byte alignment from header
@@ -2948,7 +3429,7 @@ python tools/unity/test_unity_rdc.py --work out/tests/unity-rdc
    scene draws read it: by name, or else the first constant row shaped (t/20, t, 2t, 3t). WotR and Unity game B keep
    no names, and both put a second clock of that shape a few rows later, which is not `_Time`. The section also gives
    the 60 fps frame each capture falls on and the game's frame rate between captures. **A capture's frame number
-   counts rendered frames, not 60 fps frames**: WotR's a Unity study effect captures ran at ~51 fps. r16-r19d placed
+   counts rendered frames, not 60 fps frames**: a Unity study effect captures ran at ~51 fps. r16-r19d placed
    every capture by its frame number, so each check compared the build at the wrong moment, except the one capture
    it was anchored on.
 
@@ -2971,9 +3452,9 @@ flag) ranked as the three brightest layers and the composite that reads the mask
 counted as one particle; meshes showed no `COLOR`; the summary table named textures `texture0...`; and Unity's
 RGB9E5 GI texture failed to decode.
 
-**Porting a Unity effect to Effekseer: conventions measured on WotR's a Unity study effect** (2026-10-28/29;
-a task report, whose task-local builder is where these live until a
-`tools/unity` builder exists). Each was a visible error before it was measured:
+**Porting a Unity effect to Effekseer: conventions measured on a Unity study effect** (2026-10-28/29;
+a task report; `tools/unity/build_effekseer.py` carries them since
+2026-12-06). Each was a visible error before it was measured:
 - **Texture V:** Unity counts V from the image's bottom and Effekseer from the top. Build the game's UV as
   `(u, 1 - v)` from Effekseer's UV, and flip once more where the texture is sampled. Flipping only the UV input
   scrolled the right way but sampled mirrored: the sigil's kaleidoscope showed other panes and other colours.
@@ -3015,17 +3496,231 @@ Unzipped anywhere, `run_rdc.bat "<folder>"` analyses a capture folder, or every 
 when given a folder of them (Unity game A's `Renderdoc`), and writes to `<capture folder's parent>/_analysis/`.
 Repack after a change to `tools/unity` or `tools/rdcdigest` rather than editing the bundled copies.
 
-Next, for a builder (none of this exists yet): run the census over the FX prefabs first, then map the most-used
-modules: start lifetime to life, rate and bursts to generation (one interval per node, as the Cascade reader
-already handles), shape to generation location, start speed along the shape normal plus gravity and force to
-motion, size/colour/rotation over lifetime to easing or curves, the texture sheet to UV animation, and render mode
-to sprite, ribbon or model.
+### Building a Unity effect: `build_effekseer.py`
+
+```bash
+python tools/unity/build_effekseer.py <scene.json> --work <new folder> [--efk170] [--name N] [--hdr]
+```
+
+One shared builder since 2026-12-06. The task builders of 2026-10/11 were lost in the 2026-11-07 sweep
+(`out/edits/unity-builder-20261206/REPORT.md`).
+
+Its input is a **scene file** naming which prefab summaries (`shuriken_summary.py` `summary.json`) play where and
+when. That is game logic (a blueprint's cast, projectile and hit), not prefab data; the format is in the script's
+docstring. Each part takes:
+- `at`: an anchor, in Effekseer units from the effect origin.
+- `start` and `hold`: frames at 60 fps.
+- `rays`: draws the part's LineRenderers from one anchor to another.
+- `launch`: the frame the projectile leaves.
+- `cut`: frames after `start` at which the whole part is removed.
+- `face_camera` and `keep_world`: system names (short or full path), the camera decisions below.
+
+It writes `<name>.efkefc` (1.8 tool unless `--efk170`), `<name>.edit.json` and `<name>.notes.txt`. The notes give
+one line per system: what it became, and every module or setting not converted. Exit 0 built, 1 the edit failed, 2
+usage or input error.
+
+**`--hdr` (since 2026-12-06)** also builds `<name>-hdr.efkefc` and its sidecar `<name>-hdr.hdr.json` for the HDR
+effect overlay (§ HDR effect overlay); `<name>`, built as usual, is its fallback twin. The game draws Studio particles
+into a float buffer: a ray at `_HdrColorScale` 4 that has faded to a quarter still reads full white there, and bloom
+and the display transform then take it down. In an 8-bit build the same fade shows nothing until the light drops under
+1, so skill N's beam stayed saturated 0.1-0.2 s longer than the game's (by eye against the footage). The HDR
+effect is the twin with one uniform changed on every material node (`timePrm.z` 1): the `Blend` node writes the
+unclamped light pm / a at opacity a, which draws pm exactly, and its `X` twin draws nothing. The scene's `"hdr"` block
+gives the sidecar's grade and bloom, measured per game: `{"grade": "<GLSL declaring vec3 tmOut>", "bloom": {...},
+"measured": "<where from>"}` (WotR: 1078's, measured 2026-10-31). The sidecar names `<name>` as its fallback: install
+the twin first, then the HDR effect with `tools/install/install.py --hdr-fallback <the twin's installed name>`.
+
+**The camera rule (since 2026-12-06).** WotR and Unity game B look down on the battle (WotR about 43 deg, from a DLT
+fit of capture 44472's post-VS positions, `out/edits/wotr-unityfx-r2-20261025/scratch/camfit.py`); RPGReactor
+looks level along the effect's Z axis. Unity's prefabs are set up against the game's view. The scene must give
+`"game_camera": {"pitch": <deg down>, "measured": "<where from>"}` or the builder stops. Systems that Unity turns to
+any camera (View / Facing renderers, unturned or round spawn shapes) look the same from ours and need nothing. Every
+other system (`camera_dependence`: a mesh aligned to Local / World / Velocity, a horizontal or vertical billboard, a
+billboard aligned to Local / World, a directional spawn shape the prefab or shape turns) must be named in its part's
+`face_camera` or `keep_world`, or the build stops and lists them. A system turned within 5 deg of the game's pitch is
+marked as likely aimed at the camera. A refused build (these and the scene's other input errors) exits 2 and leaves
+its work folder as empty as it found it, so the same command runs again once the scene is fixed.
+- `face_camera`: aimed at the game's camera. Its pitch and yaw are dropped, so it faces ours. skill N's hit
+  burst `Rays (1)` is turned (-43, 26, -1), the artist's aim at WotR's camera.
+- `keep_world`: placed in the world (on the ground, along a direction): drawn as placed, seen from our side
+  (skill N's FrontWave and Smoke).
+- A bent ray (§ rays below, since 2026-12-07) is decided the same way, by its LineRenderer's name.
+- A name matching no system or LineRenderer of the part, or in both lists, is an error.
+- The ray taper needs no rule: the anchors are 3D, so the caster end of a ray (z 2.8) sits 1.34x nearer our eye
+  than the target. That matches the w ratio 1002 measured from the capture (1.345).
+
+Before this rule, the hit burst's plane was drawn as aimed at WotR's camera, turned away and squashed to about
+cos 43 = 0.73 from ours.
+
+- **One shared file material for every Studio particle material.** `StudioParticle.efkmat` (16 uniforms, Effekseer's
+  maximum, and 5 texture slots) is driven by per-node uniforms, so the effect compiles one shader program pair per
+  renderer kind instead of two per keyword set (the first cast compiles each pair in ~16-27 ms). The formula is the
+  one decoded from the captures: UV, noise 0/1, texture 1, ramp, HDR and alpha scales, opacity falloff, radial alpha,
+  cutoff, the gamma value written, the HDR clamp. A new value goes into a `w` the uniform table marks unused.
+  - **Per-particle randoms** (since 2026-12-07). The shader moves noise N's UV by id x `_NoiseNIDSpeedScale` (one
+    scalar on u and v): id is the particle's U, or with `_RandomizeNoiseOffset` its custom data 1 x. It adds custom
+    data 1 y to the ramp U with `_RandomizeRampOffset`. `Studio.Visual.Particles.ParticlesMaterialController`
+    (WotR IL) sets both flags on the shared material in `Awake` (a disabled one too), from `RandomizeNoiseUv` /
+    `RandomizeColorRampOffset`. Once enabled, it gives each new particle x = random 0..1 and y = random /
+    `_ColorAlphaRamp_ST.x`. The builder writes the same as the node's Custom Data 1 `Random2D` (uniform `idPrm`:
+    the two IDSpeedScales and the flag). skill N: 5 systems (Sparks, the three SmallParticlesEmission, the hit's
+    Smoke), noise id only.
+    - **Spawn buckets (since 2026-12-08).** An `X` twin cannot share its base's random: Effekseer seeds every
+      instance from the effect's own stream (`Effekseer.Instance.cpp`), and custom data has no inherit mode. Before,
+      the twin drew its own, so in an 8-bit build the light above 1 took another noise id (and a random start cell
+      another cell). Now a system whose base draws a `Random2D` custom data 1 or a random start cell is split into
+      spawn buckets. Its particles, counted in spawn order across its spawn entries, go to bucket (index mod K).
+      Each bucket is one base/twin pair, `<node> j/K`, holding fixed values (`Fixed2D`, a fixed `StartSheet`)
+      spread over the range, y over a permutation of x's order.
+      - K is 8 at most and no more than the system's particles; one particle takes the middle value. A random cell
+        alone gets one bucket per cell, which is exactly Effekseer's own draw (`(int)GetRand(lo, hi)`: cells lo to
+        hi-1).
+      - A split that would add more than 48 pairs takes fewer buckets (noted).
+      - `--hdr` splits the same way, though its twins draw nothing, so its file stays the twin's tree with
+        `timePrm.z` as its one difference.
+      - skill N u10: 101 to 173 nodes (`out/edits/unity-twinrand-20261208/REPORT.md`).
+    - A disabled controller writes no data (id 0). Without a controller, a set flag reads the renderer's own vertex
+      stream, which is not read (drawn as 0). A LineRenderer supplies no TEXCOORD1 (0). Each case is noted.
+    - The controller also swaps a `COLOR_ALPHA_RAMP` material's ramp for its own `TexColorAlphaRamp`, or a texture
+      baked from its gradient: noted, not converted.
+    - A texture-sheet particle's noise reads UV2, the whole quad, when `_TexSheetEnabled`. The builder still samples it
+      from the cell's UV (not converted).
+  - **Opacity falloff** (`OPACITY_FALLOFF`) is read from the game's shaders (WotR vertex shader fb8359bd, pixel shader
+    b897871f; skill N's FrontWave, capture 44472 eid 10480). The falloff is pow(min(|N.V|, 1),
+    _OpacityFalloff). With `_SubstractFalloff` the pixel shader subtracts (1 - falloff) before the alpha scale;
+    otherwise it multiplies by the falloff after it. The inverted falloff is drawn as 1 - falloff; no capture of it
+    has been read.
+- **Premultiplied blending is two nodes.** A `Blend` node draws clamp(rgb) at alpha a. An `X` child, bound
+  `Already` in everything, draws `Add` with clamp(pm - clamp(rgb) a). The pair is exact while that Add part stays
+  within 0..1.
+- **Systems** convert as follows:
+  - start lifetime to life;
+  - rate and bursts to generation: one node per burst, and a mover node per system at its place in the prefab;
+  - sphere, hemisphere, circle, edge and cone shapes;
+  - start speed outward, velocity over life, and gravity as a local force field;
+  - size and colour over life as Percent curves (11 keys);
+  - start rotation and spin: the sprite roll's sign flipped, mesh 3D start rotations converted;
+  - billboard, stretched, horizontal, vertical and mesh renderers. Meshes are OBJ from `unity_dump.py`, its X
+    mirror undone, **with their vertex colours** (its `#vc` lines; Effekseer, like Unity, multiplies them into the
+    particle colour). Without them, skill N's FrontWave drew a solid yellow cup where the game draws wisps:
+    `SUBSTRACT_VERTEX_ALPHA` takes (1 - vertex alpha) off the noise. Its shockwave rings drew as wide solid discs.
+    An OBJ from an older dump gets a `mesh vertex colours unknown` note;
+  - a velocity-aligned mesh flying outward from a circle, sphere, hemisphere or donut (Unity points its +Z along
+    the velocity) is built as a turned model `<mesh>.out.efkmodel` (new x, y, z = y, -z, -x: forward to the spawn
+    rotation's outward +Y, a flat ray's face to the circle's axis). Its 3D size and size curves follow the turned
+    axes; Unity's start rotation and spin on it are not drawn. Other velocity-aligned meshes are drawn fixed, with a
+    note. Before 2026-12-06 all of skill N's 59 hit rays pointed one way;
+  - circles spawn over their whole arc: Effekseer's random circle picks one of `Circle/Division` evenly spaced
+    angles (default 8, an 8-spoke star), so the builder writes one division per degree of the arc (360 for a cone);
+  - `SizeModule` with separate axes: Unity stores the X curve as `curve`. Until 2026-12-06 the builder read only `x`,
+    found none and dropped all three size curves (skill N's hit rays lost their growth, 0.04 to 1);
+  - **per-particle randoms through curves (since 2026-12-08).** Unity draws size = start size (one random number per
+    particle) x size over life, colour = start colour (two colours lerped at one random) x colour over life.
+    Effekseer cannot multiply a random into a curve on one node: an FCurve's random offset adds, an Easing draws its
+    start, middle and end apart. Until 2026-12-08 the builder took the mean of both (skill N's sparks and small
+    particles all one size and one brightness). It does multiply through inheritance, so a system with a random start
+    size or colour and a curve gets a **carrier** per spawn node, `<name> spread` (per spawn bucket in a split
+    system, `<name> j/K spread`, the bucket's fixed custom data and cell on the drawn pair): an unrendered Sprite
+    (`IsRendered` false still computes and passes its colour) that spawns, moves and holds a uniform scale random
+    (`SinglePVA`) and the start colour random, life = the particle's longest + 2, removed with its child. Under it one
+    drawn node per particle, bound in location, rotation, scale and colour, holds the renderer, the material, the
+    rotation, the curves alone and the particle's own random life; the X twin stays under it. Notes say `... held by
+    a carrier node`. Without a curve, a uniform random size is `SinglePVA` on the node itself (Effekseer's PVA scale
+    drew X, Y and Z apart: randomly stretched billboards). A 3D start size keeps its per-axis PVA (or its mean with a
+    curve), a start size that is a curve over the emitter's duration its mean (not random);
+  - **random start colours are HSVA** (`edit`'s `"space": "hsva"`): brightness, saturation and hue each between the
+    two ends' (a grey end takes the other's hue). RGBA drew R, G and B apart: grey..white sparks came out in random
+    tints. Exact for two ends of one hue and saturation; otherwise the three vary apart within the ends' values (noted
+    with the ranges). Alpha is drawn apart from the colour (noted when both vary); ends more than half a turn apart
+    in hue stay RGBA (noted);
+  - **a random gravity** is PVA acceleration Y `[lo, hi]`, per particle, on a node without a spawn rotation.
+    Effekseer turns PVA acceleration by the spawn rotation (`EffectsRotation`, particles flying outward) but not the
+    force field's gravity, so there it stays the force field at the mean (noted);
+  - the texture sheet;
+  - draw order by render queue.
+- **LineRenderers (rays)** become `YAxisFixed` sprites. Each quad runs from the first anchor up its +Y to the second.
+  It grows at the RayView's `m_FadeInSpeed` from `launch`; without `launch`, it starts so that its tip reaches the
+  second anchor at `start`.
+  - **Fade-out:** RayView's own fade-out (`Studio.View.RayView`, read from WotR's Assembly-CSharp IL) starts at the
+    hit, `start` + `m_DelayAfterHit`. A front sweeps from the source at `m_FadeOutSpeed`, with a soft edge
+    max(0.1, `m_FadeOutDistance` / length) of the line long, and the ray is gone when it passes the target. The
+    builder writes the mean alpha over the line as a Time alpha curve.
+  - skill N's 800 m/s over 500 m on a 3.3 m line is a uniform linear fade over (L + D) / v = 0.63 s. That
+    matches the capture's ray vertex alpha between 44472 and 44485 on every ray: predicted drops 0.490 / 0.615 /
+    0.541 / 0.462, measured 0.493 / 0.616 / 0.539 / 0.462. Every ray is gone by 44498.
+  - A ray with the fade-out off, or with no RayView, holds to start + hold and fades over its last 6 frames.
+  - **Trajectory** (since 2026-12-07): RayView puts a vertex every `m_DistanceBetweenVertices` and moves each one by
+    its `m_Trajectory` blueprint. `tools/unity/studio_trajectory.py` ports the game's formula
+    (`Studio.Utility.TrajectoryCalculator.CalculateShift`, from the IL in
+    `out/edits/unity-studio-scripts-20261207/il/`) and finds the blueprint by its AssetId in the game's
+    `blueprints.zip` (the scene's `"blueprints"`, or `--blueprints`). The note says `flat, drawn straight (exact)`
+    for a trajectory that moves nothing (skill N's trajectory). 89 of WotR's 106 trajectory
+    blueprints bend. Without blueprints the note says the trajectory was not read, and the ray is drawn straight.
+  - **Bent rays** (since 2026-12-07) are drawn as a chain of quads between the game's own vertices: a holder
+    `<name> (ray)` and one `YAxisFixed` segment `<name> (ray) i/K` per pair of neighbouring vertices, each with its
+    slice of the line's texture (`mainSpd.z` segment start, `mainSpd.w` 1 - its length, as fractions of the line),
+    its span's mean gradient colour and its span's mean fade-out alpha. Above 64 segments some vertices are skipped
+    (each one kept is still a game vertex; the note gives the largest skipped offset). A fixed bend gets fixed
+    segment transforms; a wave along the ray gets location, rotation and length keys every frame. The offsets are
+    placed in the world, so a bent ray must be named in its part's `face_camera` (the bend computed in the game's
+    world and seen as the game camera saw it, `game_camera.pitch` down, its yaw taken as 0) or `keep_world` (the
+    bend in our frame, world up our +Y). Otherwise the build stops and lists it. A WotR lightning prefab: 6 rays,
+    36 segments, 72 nodes with their X twins. Under `keep_world` its sideways zigzag points into our depth and the
+    bolt looks almost straight (`out/edits/unity-bentrays-20261207/`).
+    - Not converted: `m_SnapToGround` (the game raycasts each vertex onto the ground, at most 1 m below the
+      source's height); noted per ray, drawn between the anchors.
+    - Each segment is its own quad, so the outer corner of a sharp turn can open slightly, where Unity's line shares
+      the corner point.
+    - The `X` twin of an LDR build is a copy of each segment.
+- **Not built:** systems and LineRenderers whose material has `DISTORTION_ON`. They bend the backdrop and draw no
+  colour, and in-battle distortion drew black in RPGReactor.
+- **Not built: sub-emitters** (since 2026-12-06), systems another system's SubModule names. Unity spawns them where a
+  parent particle is born, dies or collides; built standalone, they played at the part's start at full size. skill
+  N's `Noise` and `Center` (Collision sub-emitters of its falling sparks) drew an orange glow disc on the target,
+  where the game draws only small splashes where sparks land. The note names the parent and the trigger.
+- **`cut`:** the prefabs give no end of their own (they are pooled), and Unity plays every particle to its full life
+  (skill N's sparks live 2-5 s). The part's holder dies at start + cut and takes every node of the part with
+  it. Choose the value from footage, captures or a kept install; the user's rule is that battle effects end fast.
+
+**Acceptance build (2026-12-06): not passed.** skill N, built from its three prefabs (u8), against the
+installed 1038 (whose builder was lost) and the game's footage (`Renderdoc/unityfx/*.mp4`, 4 s at 60 fps). It has
+the same systems and phases, and plays 133 frames against 1038's 134. The user does not like it ("all": beam, cast,
+hit, timing). Against the footage:
+- **Beam:** in the game the ray reaches full length within 0.1 s, holds about 0.35 s, and has broken into sparkles
+  0.5 s after it appears. The build's ray loses alpha at the game's rate, but its light (x5 HDR scale, clamped in an
+  LDR build) stays saturated until the alpha is nearly gone, so it reads full for longer than the game's.
+- **Hit:** the game's hit burst is large and white-gold (partly bloom); the build's is small. From about 0.9 s after
+  the ray appears, the game draws a large blue-white swirling ring at the target, still on screen when the clip ends.
+  Neither the build nor 1038 draws it, and no capture covers it (the last, 44498, is 0.9 s after the first).
+- The build lacks what 1002/1038 carried from the user's feedback: billboards re-faced to the battle camera, depth
+  moved toward the eye, trails.
+- **u9 (camera rule, 2026-12-06):** the hit burst faces our camera and its rays spread round the full circle, growing
+  over life. The depth toward the eye was already there (the 3D caster anchor). The beam timing and the late ring are
+  unchanged and still open (`out/edits/unity-builder-20261206/REPORT.md` § Camera swap).
+- **u10 (`--hdr`, sub-emitters, timing, 2026-12-06):** the HDR build fades the beam from the start, as the game's float
+  buffer shows it; it is gone into sparkles about 0.7 s after the launch (the game: 0.6 s) and reads whiter than the
+  game's golden beam. The captures date the cast's own particles: the projectile leaves with the cast flash and hits
+  0.09 s later, so the 12-frame wait 1038 and u9 had before the launch is gone. The late swirl ring and the orange
+  column of the footage are not skill N's (most likely a companion's heal: the combat log shows a heal after each
+  cast, and no skill N system draws them). Its collision sub-emitters, built standalone, drew an orange glow
+  disc on the target; they are no longer built (REPORT.md § Beam, sub-emitters and timing).
+
+**Inputs:**
+1. Find each prefab's bundle through `Bundles/locationlist.json`, which maps an asset guid to its bundle
+   (`containers.csv` from `--list` does not list them all).
+2. Dump them: `unity_dump.py <bundles> --bundles <the game's Bundles folder> --container "<guid prefixes>"
+   --export-textures --export-meshes`. Without `--bundles`, the meshes and shaders in other bundles (WotR's `fx`,
+   `shaders`) are not loaded.
+3. Summarise the dump: `shuriken_summary.py <dump>`.
+
+`test_unity_build.py --work <folder>` (suite `unity-build`) checks the builder.
 
 ## Frames from a video
 
-There is no ffmpeg on this machine since 2026-11-07 (the copy older notes name, under
-`out/edits/ot2-recovery-video-20261009/scratch/pylib/`, was swept). `tools/video/vidframes.js` takes frames in headless
-Chrome instead, which decodes the game clips (H.264 MP4, WebM):
+`tools/video/vidframes.js` takes frames in headless Chrome, which decodes the game clips (H.264 MP4, WebM), with no
+ffmpeg. From 2026-11-07 (when the copy older notes name, under `out/edits/ot2-video-20261009/scratch/pylib/`,
+was swept) to 2026-12-07 the user's PC had no ffmpeg on `PATH`; since 2026-12-07 a standalone ffmpeg 9.0.1 is on the
+user `PATH`. Other machines and cloud sessions may have none:
 
 ```bash
 node tools/video/vidframes.js "<video>" "<capture folder>/frames-1fps-<video name>" 1          # one frame a second
@@ -3033,12 +3728,16 @@ node tools/video/vidframes.js "<video>" out/edits/<task>/footage/dense 1.5,1.6,1
 ```
 
 It seeks to each time, draws the frame `--width` px wide (default 640) and writes `s<seconds>_f<frame>.png`
-(frame = round(t x fps)) and `meta.json` (duration, fps, size). fps is read from the playing video's frame
-callbacks, so it can differ from the container's by a fraction (59.80 and 60.08 on the same 60 fps clip): take the
-container's rate when it matters. Chrome: `--chrome`, `N2E_CHROME`, the Windows install, or Playwright's Chromium,
+(frame = round(t x fps)) and `meta.json` (duration, fps and `fps_source`, the source `width`/`height`, the PNGs'
+`out_width`/`out_height`, and an MP4's `container_fps` from its sample table). fps is read from the playing video's
+frame callbacks, so it can differ from the container's by a fraction (59.80 and 60.08 on the same 60 fps clip): take
+`container_fps` when it matters; it is also the fallback when the callbacks give nothing within 10 s. Each start-up
+step prints a `phase` line; with no video metadata after `--start-timeout` seconds (default 60) it starts its Chrome
+once more, then exits 1 naming the last phase (a run on 2026-12-06 sat its whole 600 s `--timeout` with no output). Chrome: `--chrome`, `N2E_CHROME`, the Windows install, or Playwright's Chromium,
 as `tools/ingame/run.js`. `--port` (default 8831) for the page it serves; it kills only the Chrome it starts. The
 contact sheet is a few lines of Pillow. `unity_rdc.py`'s first
-step and the preview skill's `footage` still call ffmpeg: give them `--ffmpeg` with one, or use this.
+step and the preview skill's `footage` call ffmpeg: they find it on `PATH` (the user's PC since 2026-12-07), or give
+`unity_rdc.py` `--ffmpeg`; without one, use this.
 
 ## Reading IoStore containers
 
@@ -3049,11 +3748,27 @@ pairs: one study game's skill names (`ST_SkillName`, 1,160 pairs) are not in the
 found this way.
 
 ```bash
-python tools/iostore/iostore.py list "<Paks>/MyGame-Windows.utoc" ST_Skill
-python tools/iostore/iostore.py extract "<Paks>/MyGame-Windows.utoc" ST_SkillName.uasset --out out/edits/<task>/pak
-PYTHONIOENCODING=utf-8 python tools/iostore/stringtable.py "<Paks>/MyGame-Windows.utoc" ST_SkillName.uasset "スキルアルファ"
-python tools/iostore/test_iostore.py --work out/tests/iostore      # a synthetic container, no game data
+python tools/iostore/iostore.py list "<Paks>/UE56-game-Windows.utoc" ST_Skill
+python tools/iostore/iostore.py extract "<Paks>/UE56-game-Windows.utoc" ST_SkillName.uasset --out out/edits/<task>/pak
+PYTHONIOENCODING=utf-8 python tools/iostore/stringtable.py "<Paks>/UE56-game-Windows.utoc" ST_SkillName.uasset "スキルアルファ"
+python tools/iostore/shaderlib.py list "<Paks>"                    # shader libraries, and which container wins
+python tools/iostore/shaderlib.py extract "<Paks>" --out "<Exports>/<game>/ShaderLibrary-SM5-<name>"   # new folder
+python tools/iostore/shaderlib.py find "<Paks>" --checksum <32 hex>  # a capture's shader (DXBC bytes 4..20), SM6 default
+python tools/iostore/test_iostore.py --work out/tests/iostore      # synthetic containers, no game data
 ```
+
+`shaderlib.py` reads `ShaderArchive-*.ushaderbytecode` libraries (FIoStoreShaderCodeArchiveHeader version 1) and their
+shader groups, which are ShaderCode chunks compressed again inside (Oodle). `extract` writes what
+`tools/niagara/gpulink.py --shader-libraries` reads:
+- `<library>/header.json` and the library chunk;
+- `Shaders/<i>.pending.bin` (the shader's slice of its group) and `.dxbc`;
+- `summary.json`.
+
+The default format is SM5, and `--out` must be new or empty. **A library in a patch container (`_P`) wins over the
+base container's,** with its groups looked up in every given container. UE56-game needs this: the full game's UE56-game SM5 and
+SM6 headers are in `MyGame-Windows_0_P.utoc`, which holds no groups. They have the base headers' hashes in another
+order, so shader indices follow the patch header. The method reproduces the 2026-10-18 UE54-game extraction byte for byte
+(82,369 files; `out/edits/iostore-shaderlib-20261128/REPORT.md`).
 
 Both scripts were first written in task folders
 (a shader-library extraction, 2026-10-18; skill names, 2026-11-01) and moved here after the 2026-11-07
@@ -3073,6 +3788,33 @@ UE View buffer, for dating captures: the time between them, and which belong to 
 default 3 s, starts a new one). A capture's frame number does not convert to time (85, 67 and 115 "fps" within one
 BD2 cast). The default offset 2136 is UE 4.23 (BD2), where differences match particle-age differences to about 1 ms;
 for another engine, `--find` lists the floats that rise through the captures, so check a candidate against known ages.
+Known offsets: BD2 2136, OT2 2232, TS (UE 4.27) 2280.
+
+`clock` refuses (`NOT A CLOCK at offset N`) when a value is 1 s or less, or when half the neighbouring pairs or more
+read the same value. TS read at 2136 had given 0.0123 s for three captures, with no error. A few equal pairs among
+rising clocks are copies of one capture, so they only print a `WARNING`. OT2's skill H `sphere_r5` and `sphere_r6` are
+such a pair.
+
+`psreplay.py --store <store> CAPTURE:EID ...` replays a draw's pixel shader per fragment from the store alone: it
+rasterises the post-VS geometry (D3D's fill rule, perspective-correct interpolation, the draw's cull and depth states)
+and runs the stored DXBC (the op set UE 4 particle shaders use; 2D texture samples with the stored sampler states and
+mips) once with the captured scene depth and depth test and once with the depth far and no test: what the game drew,
+and the layer with nothing of the scene in front of it. A fragment's own light is o0.rgb (additive, opaque) or
+o0.a x o0.rgb (alpha). Anything else raises `ReplayError`; a draw over 3 M fragments is shaded on every k-th one (an
+alpha draw on every k-th pixel, all its fragments). Since 2026-12-08:
+- **An alpha draw is composited, not summed.** Its fragments are blended per pixel over black in draw order (instances
+  in buffer order, triangles in index order), E = E (1 - a) + a rgb, as ot2measure's own light reads the game's.
+  Summed, the instances of OT2 skill J's Main_Cyl that overlap read 1.4-3.1x the digest.
+- **Anisotropic samplers are sampled so.** A sampler with an Anisotropic filter and maxAnisotropy > 1 takes
+  N = min(ceil(Pmax / Pmin), max) trilinear taps along the footprint's major axis at level log2(Pmax / min(Pmax / Pmin,
+  max)) (Px, Py: the UV derivatives along x and y in texels). OT2 particle shaders read their shape texture through
+  an Anisotropic x8 sampler: sampled isotropically, skill J's flat ShockWave ring replayed 0.80-0.95 of the game's
+  own light and its floor circle 0.61-0.97; with it 0.98-1.03. Taps at log2(Pmax / N) instead overshot thin-ringed
+  draws by up to 1.6x (out/edits/skillj-shape-20261208, replay-aniso*.json).
+- `sincos` runs.
+
+bd2measure's and ot2measure's `game --unoccluded` use it (§ Measuring a BD2 skill from its captures, § Measuring an
+OT2 skill from its captures).
 
 `rdcdigest.py camera [-c ID] [--indices N,..] [--eid E]` reads each capture's game camera from the UE 4.2x View buffer:
 - **Pitch and vertical field.** The buffer is the one whose TranslatedWorldToView (byte 192) is a rotation and whose
@@ -3212,7 +3954,7 @@ The exact digest (2026-10-20, `out/edits/rdc-yes-digest-pilot-20261020/NOTES.md`
 every SRV of every draw stored, contributions in float, nothing over the snapshot cap
 (the largest so far, BD2's 8192x8192 R16 shadow maps, are 134 MB). Compressed, one
 capture's store was 19 % of the `.rdc` (OT0), 47 % (BD2), 54 % (TS) and 112 % (OT2
-Boost), against 14-34 % for the default digest.
+study skill), against 14-34 % for the default digest.
 
 Vertex blobs hold only the elements the draw reads: element 0 is
 `first_element`, so index `i` reads element `i + base_vertex - first_element`;
@@ -3317,6 +4059,46 @@ stride/4)` float32 array, layout, semantic arrays, entry metadata and `(pixel_x,
 using the same helpers as the CLI. `contrib()` returns a float32 array, channel names, box and original
 entry. Missing/unkept data raises an error instead of replaying or inventing values. Use the API as
 a context manager (or call `close()`).
+
+`niagara` reads a Niagara sprite, mesh or ribbon draw's particle buffers. With reflection (UE54-game; no OT0 draw has a
+Niagara VF) it finds the VF constant buffer and the buffers by name, and every sprite or mesh row is a draw instance. An
+UE54-game sprite's stride, sorted-index offset and buffers are in `NiagaraSpriteVFLooseParameters`, and its rows go through
+`SortedIndices`. A UE54-game mesh is drawn through GPUScene and its VS reads no `SortedIndices`: each instance's particle
+index is its GPUScene custom data float 0 (InstanceIdOffset stream, `InstanceCulling_InstanceIdsBuffer`, the instance's
+data0, then the last float4 of its payload; UE 5.4 primitive stride 42). Particle-buffer order is wrong for 419 of the
+668 mesh draws checked against post-VS. When a piece is missing, `niagara` keeps particle order and prints a `NOTE`
+saying why. Unwritten instance ids (0xFFFFFFFF) make the GPU draw particle 0 at every instance, and post-VS shows
+exactly that. Checked against post-VS on every UE54-game draw (out/edits/rdcdigest-reflsorted-20261206/REPORT.md). A UE54-game
+ribbon is one draw instance: its rows are the ribbon's points in order along it, the raw particle ids
+`PackedPerRibbonDataByIndex[6]`..`[7]` (Start / LastParticleId) through `SortedIndices`, with the width in the scale
+column and twist, facing, distance and the UV overrides under `--attr`; `--screen` gives each point the box of its
+cross-section vertices (a ribbon's post-VS is per vertex; the vertices at interpolation step 0 of a particle id are the
+cross-section there, found through the post-VS index buffer), so a flat ribbon's drawn width is hypot(w, h): the two
+vertices unproject to exactly the row's Width apart on all 214 UE54-game draws checked, and their centre is the particle's
+projected position (out/edits/rdcdigest-ribbonscreen-20261206/REPORT.md). Only CPU-built ribbons are read (388 of 598
+draws, post-VS dynamic parameters exact on all 306 that have them): a GPU-built one (`IndirectDrawOutputOffset` set)
+exits with the reason, because the replay re-runs the compute passes that write its index buffer and ribbon record and
+they come back wrong (a record of inf and INT_MAX with LastParticleId 51043 against 34 sorted indices;
+out/edits/rdcdigest-ribbons-20261206/REPORT.md). No UE56-game capture has a ribbon draw (8923 draws, 2026-12-06), so no
+unreflected ribbon reader exists: a draw that binds the 232-byte 5.6 ribbon VF exits naming itself
+(out/edits/rdcdigest-ue56ribbon-20261206/REPORT.md). UE56-game (UE 5.6.1, D3D12 SM 6.6) keeps no reflection: there it takes
+the vertex-shader cbuffer whose size is the 5.6 `FNiagaraSpriteUniformParameters` (596 bytes) or
+`FNiagaraMeshUniformParameters` (548), decodes it with the layout `tools/niagara/uelayout.py` derives from
+`out/ue-src-5.6.1` (UE56-game profile), and takes the buffers by format: R32_FLOAT float data with R16_FLOAT half data in the
+next register, then R32_UINT sorted indices. A sprite's stride and sorted-index offset come from its second buffer,
+`FNiagaraSpriteVFLooseParameters`. Rows are the draw's instances, through `SortedIndices` as the 5.6 VS reads them, so
+`--screen` joins each row with its own post-VS box. Checked on the skill M vortex capture (9960 eid 4967:
+colour.w 0.4537, dyn1.w 0.1342, dyn3 (0.5, 1, 1, 0), the post-VS COLOR1.w / COLOR3.w / COLOR5) and against post-VS on
+every UE56-game draw (out/edits/rdcdigest-ue56-niagara-20261206/REPORT.md). **Some UE56-game and UE54-game GPU emitters replay with a
+fill pattern instead of particles** (one value in every float, or values on one step from an offset that is not a
+multiple of it: 0.1, 1/7, down to 0.0005; NormalizedAge 8.56), and post-VS reads the same: `niagara` prints `WARNING:
+... fill pattern` on them (109 of the 1786 UE56-game draws, all GPU sprites; 427 of the 987 UE54-game sprite draws that decode and
+24 UE54-game mesh draws), and a `NOTE` when NormalizedAge leaves 0..1 (a renderer binding or a fill it misses). Date a capture
+from draws without either line. Two more `NOTE` lines: **PixelCoverage** (473 UE54-game and 533 UE56-game sprite draws): the sprite
+VS draws a sprite under 2 px enlarged to 2 px and under 1 px with the blended colour channels x coverage^2, so the drawn
+colour (post-VS TEXCOORD0) is below the particle's and the `--screen` box is the enlarged quad; and **SystemLWCTile**,
+when a world-space emitter sits in a non-zero large-world tile (world position = position + tile x 2097152; every
+capture so far has tile 0, so positions print as stored).
 
 Index/API tests run without RenderDoc:
 `python tools/rdcdigest/test_rdcdigest.py --work out/tests/rdcdigest`.

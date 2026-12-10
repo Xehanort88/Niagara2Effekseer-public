@@ -15,6 +15,12 @@ Traps:
                 like the near wall. 2026-11-15: OT2 HP Recovery's funnel drew a second, wider band ("expands twice").
                 The facing test must use the drawn surface's normal, worldNormal with its depth part x 1/s^2
                 (tools/cascade/ot2port.py facing_normal).
+  glsl3-call    a GLSL ES 3.00 texture call (textureLod, textureGrad, texelFetch, textureSize, texture(...)). The
+                game's Effekseer compiles materials as GLSL ES 1.00 (EFK__OPENGL2__), which has none of them, so the
+                material fails to compile and its sprites draw as flat coloured quads, with no error anywhere; the
+                editor's HLSL build never sees code in a GLSL-only `#ifdef TEX2D` block, so hlslcheck passes it.
+                2026-11-23: five fire probes of an OT2 study skill all read 1.171 from flat quads
+                (out/edits/needle-rebuilds-20261123/probes/invalid). Use TEX2D(tex, uv, bias), as ot2port does.
 """
 import argparse
 import re
@@ -27,6 +33,7 @@ from hlslcheck import parse_efkmat  # noqa: E402
 
 NUM = re.compile(r'(?<![\w.$])(\d+\.\d*|\.\d+|\d+)([eE][-+]?\d+)?(?![\w.])')
 UNSQUASH = re.compile(r'normalize\(normalize\(worldNormal\) \+ [0-9.e+-]+ \* dot\(normalize\(worldNormal\), \$F3\$\(')
+GLSL3 = re.compile(r'(?<![\w$])(textureLod|textureGrad|textureProj\w*|textureOffset|texelFetch\w*|textureSize|texture)\s*\(')
 FACING_RAW = re.compile(r'step\(0\.0, dot\(normalize\(worldNormal\), normalize\(cameraPosition\.xyz - worldPos\)\)\)')
 
 
@@ -59,6 +66,14 @@ def check_code(code):
     if UNSQUASH.search(code) and FACING_RAW.search(code):
         found.append(('facing-squash', 'facing test on the depth-squashed worldNormal (far walls draw as front faces): '
                       'use worldNormal with its depth part x 1/s^2 (ot2port facing_normal)'))
+    for ln in code.splitlines():
+        if ln.strip().startswith('#'):
+            continue    # a macro over the engine's own $TEX_P$ expansion (Geodesic Shield's `#define texture(s,u) ...`)
+        m = GLSL3.search(ln.split('//', 1)[0])
+        if m:
+            found.append(('glsl3-call', '%s() is GLSL ES 3.00; the game compiles GLSL ES 1.00 and the material draws flat '
+                          'quads: use TEX2D(tex, uv, bias): %s' % (m.group(1), ln.strip()[:140])))
+            break
     return found
 
 

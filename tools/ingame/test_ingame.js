@@ -85,9 +85,22 @@ test('verdict_missing_resource_fails', () => {
   assert.match(verdict(r).failures.join(), /effect resources not found \(1\): .*a4c84be5\.efkmat .*--map/);
   assert.strictEqual(verdict({ ...okCap(), missingEffectFiles: [] }).status, 'ok');
 });
+test('verdict_unused_override_fails', () => {
+  const r = { ...okCap(), servedOverrides: ['/js/a.js'], unusedOverrides: ['/js/b.js'] };
+  assert.strictEqual(verdict(r).status, 'fail');
+  assert.match(verdict(r).failures.join(), /override\(s\) never requested: \/js\/b\.js/);
+  assert.strictEqual(verdict({ ...okCap(), servedOverrides: ['/js/a.js'], unusedOverrides: [] }).status, 'ok');
+});
 test('verdict_timeout_fails', () => assert.strictEqual(verdict({ timeout: true }).status, 'fail'));
 test('verdict_page_error_fails', () => assert.match(verdict({ pageError: 'Error: boom\n at x' }).failures[0], /page error: Error: boom$/));
 test('verdict_engine_error_fails', () => assert.strictEqual(verdict({ ...okTime(), engineErrors: ['LoadError'] }).status, 'fail'));
+// 2026-11-24: a material the GPU refused draws flat quads with no other sign (textureLod probes)
+test('verdict_shader_error_fails', () => {
+  const v = verdict({ ...okCap(), shaderErrors: ["compile: ERROR: 0:88: 'textureLod' : no matching overloaded function found  | tx3 = textureLod(efk_t5, uv, 0.0);"] });
+  assert.strictEqual(v.status, 'fail');
+  assert.match(v.failures.join(), /1 shader\(s\) failed to compile or link .*textureLod/);
+  assert.strictEqual(verdict({ ...okCap(), shaderErrors: [] }).status, 'ok');
+});
 test('verdict_load_error_fails', () => assert.match(verdict({ ...okTime(), errors: ['effects/x.efkefc'] }).failures.join(), /load errors: effects\/x.efkefc/));
 test('verdict_never_ended_fails', () => { const r = okTime(); r.cold.ended = false; assert.match(verdict(r).failures.join(), /cold play: animation did not end/); });
 test('verdict_never_started_fails', () => { const r = okTime(); r.warm.requestToStartMs = null; r.warm.ended = false; assert.match(verdict(r).failures.join(), /warm play: animation never started/); });
@@ -162,6 +175,59 @@ test('verdict_overlay_asked_for_passes', () => assert.strictEqual(verdict({ ...o
 test('verdict_scene_path_passes', () => assert.strictEqual(verdict({ ...okCap(), effekseerPath: 'scene', overlayRequested: false, sceneLayer: true }).status, 'ok'));
 test('verdict_old_result_without_overlay_flag_passes', () => assert.strictEqual(verdict({ ...okCap(), effekseerPath: 'overlay' }).status, 'ok'));
 test('verdict_console_error_warns',() => assert.strictEqual(verdict({ ...okTime(), console: { 'error: x': 2, 'warn: y': 1 } }).status, 'warn'));
+
+test('backdrop_prepare_scales_any_size_and_cleans', () => {
+  const src = fs.readFileSync(path.join(__dirname, 'run.js'), 'utf8');
+  const fn = src.slice(src.indexOf('function backdropPrepare('), src.indexOf('const pairs ='));
+  function makeEnv(readyNow, bw, bh) {
+    let listener = null;
+    const bm = {
+      width: readyNow ? bw : 0,
+      height: readyNow ? bh : 0,
+      addLoadListener(cb) { if (readyNow) cb(this); else listener = cb; },
+      finishLoad() { this.width = bw; this.height = bh; if (listener) listener(this); },
+    };
+    const battleField = { kind: 'battleField' };
+    const baseSprite = {
+      children: [{ kind: 'bg' }, battleField],
+      addChildAt(child, idx) { this.children.splice(idx, 0, child); },
+    };
+    class Sprite { constructor(bitmap) { this.bitmap = bitmap; this.scale = { x: 1, y: 1 }; } }
+    class Spriteset_Battle { createLowerLayer() { this._baseSprite = baseSprite; this._battleField = battleField; } }
+    class Sprite_Battler { constructor() { this.visible = true; } update() {} }
+    class Scene_Battle { constructor() { this._windowLayer = { visible: true }; } update() {} }
+    const env = {
+      Graphics: { width: 1280, height: 720 },
+      ImageManager: { loadPicture(name) { assert.strictEqual(name, 'N2E_BG'); return bm; } },
+      Sprite, Spriteset_Battle, Sprite_Battler, Scene_Battle,
+    };
+    return { env, bm, baseSprite, battleField };
+  }
+  // Ready 640x360 bitmap scales immediately to 2x2 and inserts right under _battleField; no clean leaves battlers/windows visible.
+  const e1 = makeEnv(true, 640, 360);
+  require('vm').runInNewContext(fn + '; eval(backdropPrepare(true, false));', e1.env);
+  const ss1 = new e1.env.Spriteset_Battle(); ss1.createLowerLayer();
+  const bfIdx1 = e1.baseSprite.children.indexOf(e1.battleField);
+  assert.strictEqual(bfIdx1, 2);
+  const sp1 = e1.baseSprite.children[bfIdx1 - 1];
+  assert.deepStrictEqual([sp1.scale.x, sp1.scale.y], [2, 2]);
+  const bat1 = new e1.env.Sprite_Battler(), sc1 = new e1.env.Scene_Battle();
+  bat1.update(); sc1.update();
+  assert.deepStrictEqual([bat1.visible, sc1._windowLayer.visible], [true, true]);
+
+  // Async 320x180 bitmap scales to 4x4 once loaded; clean hides battlers and _windowLayer.
+  const e2 = makeEnv(false, 320, 180);
+  require('vm').runInNewContext(fn + '; eval(backdropPrepare(true, true));', e2.env);
+  const ss2 = new e2.env.Spriteset_Battle(); ss2.createLowerLayer();
+  const bfIdx2 = e2.baseSprite.children.indexOf(e2.battleField);
+  const sp2 = e2.baseSprite.children[bfIdx2 - 1];
+  assert.deepStrictEqual([sp2.scale.x, sp2.scale.y], [1, 1]);
+  e2.bm.finishLoad();
+  assert.deepStrictEqual([sp2.scale.x, sp2.scale.y], [4, 4]);
+  const bat2 = new e2.env.Sprite_Battler(), sc2 = new e2.env.Scene_Battle();
+  bat2.update(); sc2.update();
+  assert.deepStrictEqual([bat2.visible, sc2._windowLayer.visible], [false, false]);
+});
 
 // ---- compare ---------------------------------------------------------------
 // Two-pixel frames (8 bytes); record size [2, 1].
@@ -380,12 +446,86 @@ if (!opts.noChrome) {
     assert.deepStrictEqual([lines[0].preloadId, lines[0].status], [true, 'fail']);
     assert.match(lines[0].failures.join(), /--preload-id, but the effect was not loaded/);
   });
+  test('run_override_never_requested_fails', () => {
+    // 2026-12-03: from Git Bash "/js/x.js=..." arrived as "C:/Program Files/Git/js/x.js=...", matched no URL, and the
+    // run played the project's own file with status ok (out/edits/ingame-override-guard-20261203).
+    const file = path.join(WORK, 'projects', 'override-stand-in.js');
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '// stand-in');
+    const page = `<script>fetch('/js/used.js').then(() => fetch('/__result', { method: 'POST', body: JSON.stringify(${JSON.stringify(okTime())}) }));</script>`;
+    const proj = project('override', page);
+    const ok = runjs('override-used', proj, ['--ids', '1', '--timeout', '60', '--override', '/js/used.js=' + file], 0);
+    assert.deepStrictEqual([ok.lines[0].status, ok.lines[0].servedOverrides, ok.lines[0].unusedOverrides], ['ok', ['/js/used.js'], []]);
+    const bad = runjs('override-unused', proj, ['--ids', '1', '--timeout', '60', '--override', '/js/used.js=' + file, '--override', '/js/never.js=' + file], 1);
+    assert.strictEqual(bad.lines[0].status, 'fail');
+    assert.match(bad.lines[0].failures.join(), /override\(s\) never requested: \/js\/never\.js/);
+  });
+  test('run_bad_override_usage_exit_2', () => {
+    const proj = project('override-usage', 'no game here');
+    const file = path.join(WORK, 'projects', 'override-stand-in.js');
+    fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '// stand-in');
+    for (const [arg, why] of [['C:/Program Files/Git/js/x.js=' + file, /MSYS_NO_PATHCONV=1/], ['js/x.js=' + file, /not a URL path/],
+      ['/js/x.js=' + path.join(WORK, 'projects', 'no-such-file.js'), /file not found/]]) {
+      const r = node('run.js', ['--project', proj, '--out', path.join(WORK, 'run', 'override-usage'), '--port', String(PORT), '--ids', '1', '--override', arg]);
+      assert.strictEqual(r.status, 2, `exit ${r.status} for ${arg}`);
+      assert.match(r.stderr, why, arg);
+    }
+  });
   test('run_bad_limits_usage_exit_2', () => {
     const proj = project('limits', 'no game here');
     for (const args of [['--max-frames', '0'], ['--capture-seconds', 'x'], ['--timeout', '-5']]) {
       const r = node('run.js', ['--project', proj, '--out', path.join(WORK, 'run', 'limits'), '--port', String(PORT), '--ids', '1', ...args]);
       assert.strictEqual(r.status, 2, `exit ${r.status} for ${args.join(' ')}`);
     }
+  });
+  test('run_backdrop_usage_exit_2', () => {
+    const proj = project('backdrop-usage', 'no game here');
+    const bgFile = path.join(WORK, 'projects', 'bg-test.png');
+    fs.mkdirSync(path.dirname(bgFile), { recursive: true }); fs.writeFileSync(bgFile, 'png-bytes');
+    for (const [args, why] of [
+      [['--backdrop', path.join(WORK, 'projects', 'missing-bg.png')], /--backdrop: file not found/],
+      [['--backdrop', path.dirname(bgFile)], /--backdrop: file not found/],
+      [['--backdrop', bgFile, '--override', '/img/pictures/N2E_BG.png=' + bgFile], /--backdrop conflicts with --override \/img\/pictures\/N2E_BG\.png/],
+    ]) {
+      const r = node('run.js', ['--project', proj, '--out', path.join(WORK, 'run', 'backdrop-usage'), '--port', String(PORT), '--ids', '1', ...args]);
+      assert.strictEqual(r.status, 2, `exit ${r.status} for ${args.join(' ')}`);
+      assert.match(r.stderr, why, args.join(' '));
+    }
+  });
+  test('run_backdrop_served_ok_and_unserved_fails', () => {
+    const bgFile = path.join(WORK, 'projects', 'backdrop-sample.png');
+    const payload = Buffer.from('FAKE_PNG_BACKDROP_DATA');
+    fs.mkdirSync(path.dirname(bgFile), { recursive: true }); fs.writeFileSync(bgFile, payload);
+    const noFetchProj = project('backdrop-nofetch', postResult(okCap()));
+    const bad = runjs('backdrop-unserved', noFetchProj, ['--ids', '1', '--mode', 'capture', '--timeout', '60', '--backdrop', bgFile], 1);
+    assert.strictEqual(bad.lines[0].status, 'fail');
+    assert.deepStrictEqual(bad.lines[0].unusedOverrides, ['/img/pictures/N2E_BG.png']);
+    assert.match(bad.lines[0].failures.join(), /override\(s\) never requested: \/img\/pictures\/N2E_BG\.png/);
+
+    const fetchPage = `<script>Promise.all([
+      fetch('/__job.json').then((r) => r.json()),
+      fetch('/img/pictures/N2E_BG.png').then((r) => r.arrayBuffer()),
+    ]).then(([j, buf]) => {
+      const bytes = Array.from(new Uint8Array(buf));
+      const r = ${JSON.stringify(okCap())}; delete r.tag;
+      r.gotPrepare = j.prepare || ''; r.gotBackdropBytes = bytes;
+      fetch('/__result', { method: 'POST', body: JSON.stringify(r) });
+    });</script>`;
+    const fetchProj = project('backdrop-fetch', fetchPage);
+    const ok = runjs('backdrop-served', fetchProj, ['--ids', '1', '--mode', 'capture', '--timeout', '60', '--backdrop', bgFile, '--backdrop-clean'], 0);
+    assert.deepStrictEqual([ok.lines[0].status, ok.lines[0].servedOverrides, ok.lines[0].unusedOverrides, ok.lines[0].backdropClean],
+      ['ok', ['/img/pictures/N2E_BG.png'], [], true]);
+    assert.strictEqual(ok.lines[0].backdrop, path.resolve(bgFile));
+    assert.deepStrictEqual(ok.lines[0].gotBackdropBytes, Array.from(payload));
+    assert.match(ok.lines[0].gotPrepare, /Spriteset_Battle\.prototype\.createLowerLayer/);
+    assert.match(ok.lines[0].gotPrepare, /Sprite_Battler\.prototype\.update/);
+    assert.match(ok.lines[0].gotPrepare, /Scene_Battle\.prototype\.update/);
+
+    const jobsFile = path.join(WORK, 'jobs-backdrop.json');
+    fs.writeFileSync(jobsFile, JSON.stringify([{ tag: 'bg-job', id: 1, mode: 'capture', backdrop: bgFile, backdropClean: true }]));
+    const jobRes = runjs('backdrop-jobs', fetchProj, ['--jobs', jobsFile, '--timeout', '60'], 0);
+    assert.deepStrictEqual([jobRes.lines[0].tag, jobRes.lines[0].status, jobRes.lines[0].servedOverrides, jobRes.lines[0].backdropClean],
+      ['bg-job', 'ok', ['/img/pictures/N2E_BG.png'], true]);
+    assert.strictEqual(jobRes.lines[0].backdrop, path.resolve(bgFile));
   });
   test('run_capture_clears_stale_frames', () => {
     // An earlier, longer run of the same tag left f099; run.js removes only its own frame files.
@@ -422,6 +562,15 @@ if (opts.project && !opts.noChrome) {
     assert.match(lines[0].engineErrors.join(), /injected engine error/);
     // The exception stops the game loop: the game-frame limits cannot trip, the stall guard must.
     assert.ok(lines[0].cold.stalled, JSON.stringify(lines[0].cold));
+  });
+  test('live_shader_error_fails', () => {
+    // 2026-11-24: a shader the GPU refuses is recorded by page.js's compileShader hook, with the offending line
+    const bad = 'precision mediump float; void main() { gl_FragColor = textureLod(undefinedSampler, vec2(0.0), 0.0); }';
+    const { lines } = runjs('live-shader', P, ['--ids', ID, '--max-frames', '300', '--prepare',
+      `(function () { const c = document.createElement('canvas'), gl = c.getContext('webgl'); const s = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(s, ${JSON.stringify(bad)}); gl.compileShader(s); })();`], 1);
+    assert.strictEqual(lines[0].status, 'fail');
+    assert.match(lines[0].failures.join(), /1 shader\(s\) failed to compile or link/);
+    assert.match(lines[0].shaderErrors.join(), /compile: ERROR: .*\| precision mediump float/);
   });
   test('live_page_error_fails', () => {
     const { lines } = runjs('live-page', P, ['--ids', ID, '--prepare', 'throw new Error("injected prepare error");'], 1);
