@@ -1118,6 +1118,24 @@ def main():
             except Exception as exc:
                 failure("cross_build newer_fixture_exit_3", exc)
                 failed += 1
+            try:
+                # Both builds lint against one corpus cache (a baseline alternates them). With one Readers key
+                # each build threw the other's cache away and read the whole corpus again; each keeps its section.
+                folder = run / "lint-cache-both"
+                folder.mkdir()
+                catalogue = folder / "catalogue.json"
+                catalogue.write_text(json.dumps({"effects": [{"path": str(old.base)}]}), encoding="utf-8")
+                counts = [suite.tool("lint", old.base, "--catalogue", catalogue).stdout
+                          for suite in (old, new, old, new)]
+                for i, out in enumerate(counts):
+                    contains(out, "cache 0 hit / 1 miss" if i < 2 else "cache 1 hit / 0 miss")
+                sections = json.loads((folder / "lint-cache.json").read_text(encoding="utf-8"))["Readers"]
+                require(len(sections) == 2, "expected one cache section per build, got %d" % len(sections))
+                print("PASS cross_build lint_cache_one_section_per_build", flush=True)
+                passed += 1
+            except Exception as exc:
+                failure("cross_build lint_cache_one_section_per_build", exc)
+                failed += 1
         if path_before is not None:
             try:
                 added = [e for e in entries_under(user_path(), work) if e not in entries_under(path_before, work)]

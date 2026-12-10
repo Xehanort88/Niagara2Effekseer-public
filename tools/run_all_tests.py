@@ -12,7 +12,8 @@ every line. Statuses:
     FAIL     non-zero exit, or a failure line in the output despite exit 0
     TIMEOUT  stopped after --timeout seconds (only the process tree this runner started is stopped)
     UNKNOWN  exit 0 but no summary line this runner recognises: read the log
-    NOT RUN  an input the suite needs is missing (--master, --project, a font, a Python module, node)
+    NOT RUN  an input the suite needs is missing (--master and no BD2 export, --project, a font, a Python module,
+             node)
 Exit: 0 every selected suite passed; 1 any FAIL, TIMEOUT or UNKNOWN; 2 nothing failed but some suites skipped
 tests or did not run, or a test file on disk is not registered here (it was not run).
 """
@@ -67,6 +68,31 @@ def needs_option(option, what, *passed):
     return extra
 
 
+# The master material in a UE 4.23 export (the folder NIAGARA_EXPORTS names): the
+# test_ue423* suites' --master when none is given. test_ue423shaders.py finds its own --base default (MI_Aab_e26) beside
+# it. Until 2026-11-27 both suites showed NOT RUN on a machine that had the export.
+BD2_MASTER = 'Content/Effects/Materials/Master/M_EffectBasic.uexp'
+
+
+def default_bd2_master():
+    return Path(os.environ.get('NIAGARA_EXPORTS') or '.') / BD2_MASTER
+
+
+def ue423_extra(*passed):
+    """--master given, else the BD2 export's master when it is on this machine; NOT RUN naming where it looked."""
+    def extra(args):
+        master = args.master or default_bd2_master()
+        if args.master is None and not Path(master).is_file():   # a --master given goes through: the suite fails on it
+            return [], 'needs --master <UE 4.23 master material export>: %s not found' % master
+        argv = ['--master', str(master)]
+        for opt in passed:
+            v = getattr(args, opt)
+            if v is not None:
+                argv += ['--%s' % opt, str(v)]
+        return argv, None
+    return extra
+
+
 def font_extra(args):
     # Any complete font serves: the suite compares the committed generator with the current one on the same font.
     candidates = [Path(args.font)] if args.font else [DEFAULT_FONT] + [Path(f) for f in FALLBACK_FONTS]
@@ -113,18 +139,20 @@ SUITES = [
     Suite('author-efkauthor', 'tools/author/test_efkauthor.py'),
     Suite('author-efkbolts', 'tools/author/test_efkbolts.py'),
     Suite('cascade-bd2', 'tools/cascade/test_bd2.py'),
+    Suite('cascade-bd2measure', 'tools/cascade/test_bd2measure.py'),
     Suite('cascade-build_effekseer', 'tools/cascade/test_build_effekseer.py'),
     Suite('cascade-capture', 'tools/cascade/test_capture.py'),
     Suite('cascade-cascade', 'tools/cascade/test_cascade.py'),
     Suite('cascade-digest_source', 'tools/cascade/test_digest_source.py'),
     Suite('cascade-ot2measure', 'tools/cascade/test_ot2measure.py'),
     Suite('cascade-ot2port', 'tools/cascade/test_ot2port.py'),
+    Suite('cascade-ot2seq', 'tools/cascade/test_ot2seq.py'),
     Suite('cascade-sqex', 'tools/cascade/test_sqex.py', work=False),
     Suite('cascade-ue418', 'tools/cascade/test_ue418.py', work=False),
     Suite('cascade-ue423material', 'tools/cascade/test_ue423material.py', work=False,
-          extra=needs_option('master', 'UE 4.23 master material export')),
+          extra=ue423_extra()),
     Suite('cascade-ue423shaders', 'tools/cascade/test_ue423shaders.py', work=False,
-          extra=needs_option('master', 'UE 4.23 master material export', 'base')),
+          extra=ue423_extra('base')),
     Suite('cascade-tsport', 'tools/cascade/tsport/test_tsport.py', extra=tsport_extra),
     Suite('effectjob', 'tools/effectjob/test_effectjob.py'),
     Suite('fontatlas', 'tools/fontatlas/test_make_atlases.py', modules=('fontTools',), extra=font_extra),
@@ -136,13 +164,19 @@ SUITES = [
     Suite('ingame-lightning_audit', 'tools/ingame/test_lightning_audit.py', work=False),
     Suite('ingame-preview_backdrop', 'tools/ingame/test_preview_backdrop.py', work=False, modules=('numpy',)),
     Suite('install', 'tools/install/test_install.py'),
+    Suite('install-final', 'tools/install/test_final.py'),
     Suite('iostore', 'tools/iostore/test_iostore.py'),
+    Suite('isolate', '.claude/skills/isolate/test_iso.py'),
+    Suite('capture-intake', '.claude/skills/capture-intake/test_intake.py', work=False),
+    Suite('tool-change', '.claude/skills/tool-change/test_checks.py', work=False),
     Suite('meshimport', 'tools/meshimport/test_meshimport.py'),
     Suite('niagara', 'tools/niagara/test_niagara.py', work=False),
     Suite('portable', 'tools/test_portable.py'),
     Suite('rdcdigest', 'tools/rdcdigest/test_rdcdigest.py'),
     Suite('unity', 'tools/unity/test_unity.py', modules=('yaml',)),
+    Suite('unity-build', 'tools/unity/test_unity_build.py', modules=('yaml', 'PIL')),
     Suite('unity-rdc', 'tools/unity/test_unity_rdc.py'),
+    Suite('video', 'tools/video/test_vidframes.js', work=False, runner='node'),
 ]
 
 # The summary formats the suites print, anchored at the start of a line: test descriptions quote tool output such as
@@ -299,7 +333,8 @@ def main():
     ap.add_argument('--timeout', type=float, default=1200, help='seconds per suite (default 1200)')
     ap.add_argument('--port', type=int, default=8931,
                     help='port of test_ingame.js; test_hdr_overlay.py gets the next one (default 8931)')
-    ap.add_argument('--master', type=Path, help='passed to the test_ue423* suites')
+    ap.add_argument('--master', type=Path, help='passed to the test_ue423* suites (default: the BD2 export: %s, '
+                    'when present)' % BD2_MASTER)
     ap.add_argument('--base', type=Path, help='passed to test_ue423shaders.py')
     ap.add_argument('--project', type=Path, help='game project: test_hdr_overlay.py, live cases of test_ingame.js')
     ap.add_argument('--font', type=Path, help='font for test_make_atlases.py (default %s, else %s)'

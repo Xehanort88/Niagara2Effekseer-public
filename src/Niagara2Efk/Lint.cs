@@ -23,7 +23,8 @@ namespace Niagara2Efk
 	static class Lint
 	{
 		static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
-		const int CacheSchema = 1;
+		const int CacheSchema = 2;
+		const int CacheSections = 4;
 		// How the runtime plays a curve whose key span is not a multiple of Sampling (a short tail).
 		// 1.80.3 (and 1.70e) spread the short last segment over a full Sampling, then snap to the
 		// last key; 1.80.7 (upstream #1164) plays it at its real length. 1.80.7 is the default:
@@ -97,11 +98,19 @@ namespace Niagara2Efk
 			public string Error { get; set; }
 			public List<string> Signatures { get; set; } = new List<string>();
 		}
+		// One section per reader set (since 2026-12-10, schema 2): the 1.70 and 1.8 builds read the corpus with
+		// different DLLs, and with one Readers key each lint by the other build threw the whole cache away and read the
+		// corpus again (every 1.70/1.8 alternation of a baseline run). Each build keeps its own section; the oldest
+		// beyond CacheSections go (a rebuilt DLL is a new key).
+		public class CacheSection
+		{
+			public long UsedUtcTicks { get; set; }
+			public Dictionary<string, CacheEntry> Files { get; set; } = new Dictionary<string, CacheEntry>();
+		}
 		public class Cache
 		{
 			public int Schema { get; set; }
-			public string Readers { get; set; }
-			public Dictionary<string, CacheEntry> Files { get; set; } = new Dictionary<string, CacheEntry>();
+			public Dictionary<string, CacheSection> Readers { get; set; } = new Dictionary<string, CacheSection>();
 		}
 		public class Report
 		{
@@ -401,7 +410,8 @@ namespace Niagara2Efk
 				try { previous = JsonSerializer.Deserialize<Cache>(File.ReadAllText(cacheFile)); }
 				catch (Exception e) { Console.Error.WriteLine("lint: ignoring unreadable cache: " + e.Message); }
 			}
-			if (previous?.Schema != CacheSchema || previous.Readers != readers || previous.Files == null) previous = new Cache();
+			if (previous?.Schema != CacheSchema || previous.Readers == null) previous = new Cache();
+			var section = previous.Readers.TryGetValue(readers, out var kept) && kept?.Files != null ? kept : new CacheSection();
 			var entries = new CacheEntry[paths.Length];
 			int hits = 0, misses = 0;
 			Parallel.For(0, paths.Length, new ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
@@ -409,7 +419,7 @@ namespace Niagara2Efk
 				string path = paths[i]; var info = new FileInfo(path);
 				try
 				{
-					if (info.Exists && previous.Files.TryGetValue(path, out var old) && old.Size == info.Length && old.MtimeUtcTicks == info.LastWriteTimeUtc.Ticks)
+					if (info.Exists && section.Files.TryGetValue(path, out var old) && old.Size == info.Length && old.MtimeUtcTicks == info.LastWriteTimeUtc.Ticks)
 					{ entries[i] = old; System.Threading.Interlocked.Increment(ref hits); return; }
 					System.Threading.Interlocked.Increment(ref misses);
 					// Signatures do not depend on the runtime.
@@ -421,11 +431,16 @@ namespace Niagara2Efk
 				}
 				catch (Exception e) { entries[i] = new CacheEntry { Size = -1, Error = e.Message }; }
 			});
-			var cache = new Cache { Schema = CacheSchema, Readers = readers };
+			var mine = new CacheSection { UsedUtcTicks = DateTime.UtcNow.Ticks };
+			var cache = new Cache { Schema = CacheSchema };
+			foreach (var other_ in previous.Readers.Where(kv => kv.Key != readers && kv.Value?.Files != null)
+				.OrderByDescending(kv => kv.Value.UsedUtcTicks).Take(CacheSections - 1))
+				cache.Readers[other_.Key] = other_.Value;
+			cache.Readers[readers] = mine;
 			var signatures = new Dictionary<string, string>(StringComparer.Ordinal);
 			for (int i = 0; i < paths.Length; i++)
 			{
-				var entry = entries[i]; cache.Files[paths[i]] = entry;
+				var entry = entries[i]; mine.Files[paths[i]] = entry;
 				if (entry.Error != null) report.UnreadableCorpusFiles.Add(new Effect { File = paths[i], Reader = entry.Reader, Error = entry.Error });
 				foreach (string signature in entry.Signatures) signatures.TryAdd(signature, paths[i]);
 			}
