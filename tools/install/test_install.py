@@ -343,6 +343,18 @@ def main():
     out = retire('--ids', str(ids['Other']), '%d,%d' % (ids['HitPhysical'], moved_id), code=2)
     require('skill 1 Bolt' in out and 'Troops.json (command 337)' in out and anim_file.read_bytes() == before, out)
     passed += 1; print('PASS retire refuses animations a skill or a battle event uses, naming each')
+    # plugin data names animations too: ActionSequences.json (Reactor's battle sequences) under animationId keys,
+    # nested in step lists; ASSEMBLER TEST PROJECT's held 13 installed ids retire.py did not see (2026-12-08)
+    seq = project / 'data/ActionSequences.json'
+    seq.write_text(json.dumps([None, {'id': 1, 'name': 'Summon', 'steps': [{'type': 'animation', 'animationId': moved_id},
+                                                                         {'type': 'wait', 'animationId': True}]}]))
+    out = retire('--ids', str(moved_id), code=2)
+    require('ActionSequences.json (animationId)' in out and anim_file.read_bytes() == before, out)
+    seq.write_text('[null, {"id": 1,')
+    out = retire('--ids', str(moved_id), code=2)
+    require('cannot read' in out and 'ActionSequences.json' in out and anim_file.read_bytes() == before, out)
+    seq.unlink()
+    passed += 1; print('PASS retire refuses animations any data file names (ActionSequences.json), and an unreadable one')
     out = retire('--ids', str(moved_id), str(hdr_id), '--archive', str(archive))
     require('DRY RUN' in out and anim_file.read_bytes() == before and (hdr_dir / 'T-hdr.efkefc').exists()
             and not archive.exists(), out)
@@ -369,6 +381,33 @@ def main():
             and (hdr_dir / 'Old.efkefc').exists()
             and (project / 'effects/Edited/Moved/T.efkefc').exists(), out)
     passed += 1; print('PASS --restore puts entries and files back byte for byte')
+    # REACTOR DRAFT PROJECT's Animations.json is JSON indented by 2 (LF): retiring two draft animations passed the
+    # dry run, then --apply refused it after writing retired.json (2026-12-09)
+    line_bytes = anim_file.read_bytes()
+    entries = json.loads(line_bytes)
+    indent2 = json.dumps(entries, indent=2, ensure_ascii=False).encode('utf-8')
+    anim_file.write_bytes(indent2)
+    archive_i2 = work / 'retired-indent2'
+    out = retire('--ids', str(moved_id), '--archive', str(archive_i2), '--apply')
+    after = anim_file.read_bytes()
+    require('RETIRE OK' in out and after == json.dumps([dict(blank, id=moved_id) if i == moved_id else e
+                                                         for i, e in enumerate(entries)], indent=2,
+                                                        ensure_ascii=False).encode('utf-8')
+            and b'\r\n' not in after and not (project / 'effects/Edited/Moved/T.efkefc').exists(), out)
+    out = retire('--restore', str(archive_i2 / 'retired.json'), '--apply')
+    require('RESTORE OK' in out and anim_file.read_bytes() == indent2
+            and (project / 'effects/Edited/Moved/T.efkefc').exists(), out)
+    indent4 = json.dumps(entries, indent=4).encode('utf-8')
+    anim_file.write_bytes(indent4)
+    archive_i4 = work / 'retired-indent4'
+    out = retire('--ids', str(moved_id), '--archive', str(archive_i4), code=2)
+    require('neither one entry per line nor JSON indented by 2' in out and 'DRY RUN' not in out
+            and anim_file.read_bytes() == indent4 and not archive_i4.exists(), out)
+    out = retire('--ids', str(moved_id), '--archive', str(archive_i4), '--apply', code=2)
+    require(anim_file.read_bytes() == indent4 and not archive_i4.exists()
+            and (project / 'effects/Edited/Moved/T.efkefc').exists(), out)
+    anim_file.write_bytes(line_bytes)
+    passed += 1; print('PASS retire/restore keep an indent-2 Animations.json; another format is refused in the dry run, nothing written')
     before = anim_file.read_bytes()
     r = subprocess.run([sys.executable,str(ROOT/'tools/install/install.py'),'--project',str(project),'--spec',str(lspec),
         '--dest','Edited/HDR/Body','--no-animation','--tool',str(a.tool),'--work',str(work/'stage-body')],capture_output=True,text=True)
@@ -410,6 +449,32 @@ def main():
             and json.loads(anim_file.read_text())[twin_id]['effectName']=='',r.stdout+r.stderr)
     retire('--restore',str(archive5/'retired.json'),'--apply')
     passed+=1;print('PASS retiring a fallback twin\'s animation keeps its file while the HDR effect that names it stays')
+    # an orphan moved in the same run protects nothing: its sidecar named a retiring animation's file (a split
+    # round's) and a companion with no animation (another round's); both stayed behind on 2026-12-08
+    (hdr_dir/'Lone.efkefc').write_bytes(b'a twin whose animation is retired')
+    (hdr_dir/'Lost-hdr.efkefc').write_bytes(b'an HDR round installed without an animation')
+    (hdr_dir/'Lost-companion.efkefc').write_bytes(b'its companion')
+    (hdr_dir/'Lost-hdr.hdr.json').write_text(json.dumps(dict(good,fallback='Lone',companion='Lost-companion')))
+    entries=json.loads(anim_file.read_text());lone_id=len(entries)
+    entries.append(dict(entries[hdr_id],id=lone_id,name='Lone twin',effectName='Edited/HDR/Lone'))
+    anim_file.write_bytes(('[\r\n'+',\r\n'.join(json.dumps(e,separators=(',',':'))for e in entries)+'\r\n]').encode())
+    staying=['T-hdr.efkefc','T-hdr.hdr.json','T-ldr.efkefc','Body.efkefc','Glow.efkefc']
+    lost=['Lone.efkefc','Lost-hdr.efkefc','Lost-hdr.hdr.json','Lost-companion.efkefc']
+    archive6=work/'retired-orphan-sidecar'
+    out=retire('--ids',str(lone_id),'--orphans','Edited/HDR','--archive',str(archive6),'--apply')
+    require(all(not (hdr_dir/f).exists() and (archive6/'effects/Edited/HDR'/f).exists() for f in lost)
+            and all((hdr_dir/f).exists() for f in staying) and 'names it as its fallback' not in out,out)
+    retire('--restore',str(archive6/'retired.json'),'--apply')
+    require(all((hdr_dir/f).exists() for f in lost+staying),'restore did not put the orphan round back')
+    # with --orphans, a retired round's own companion is listed with its round, not as an orphan
+    entries=json.loads(anim_file.read_text());lost_id=len(entries)
+    entries.append(dict(entries[hdr_id],id=lost_id,name='Lost round',effectName='Edited/HDR/Lost-hdr'))
+    anim_file.write_bytes(('[\r\n'+',\r\n'.join(json.dumps(e,separators=(',',':'))for e in entries)+'\r\n]').encode())
+    out=retire('--ids',str(lost_id),'--orphans','Edited/HDR','--archive',str(work/'retired-label'))
+    require('no animation plays Edited/HDR/Lost-companion' not in out
+            and any(l.strip().startswith(str(lost_id)) and 'Lost-companion.efkefc' in l for l in out.splitlines()),out)
+    for f in lost: (hdr_dir/f).unlink()
+    passed+=1;print('PASS an orphan moved in the same run protects nothing: its fallback and companion move with it')
     print('RESULT: %d passed, 0 failed' % passed)
 
 

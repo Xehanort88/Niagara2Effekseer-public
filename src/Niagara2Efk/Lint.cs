@@ -352,7 +352,8 @@ namespace Niagara2Efk
 			return result;
 		}
 
-		static void SaveJson<T>(string file, T data)
+		const int CacheSaveAttempts = 5;
+		static void SaveJson<T>(string file, T data, bool cache = false)
 		{
 			Directory.CreateDirectory(Path.GetDirectoryName(file));
 			// Unique temporary file permits concurrent lint commands without truncation.
@@ -362,7 +363,22 @@ namespace Niagara2Efk
 				// Through a stream: a whole project's report (635 effects, every curve's keys) as one string ran out
 				// of memory.
 				using (FileStream stream = File.Create(temporary)) JsonSerializer.Serialize(stream, data, Json);
-				File.Move(temporary, file, true);
+				for (int attempt = 1; ; attempt++)
+				{
+					try { File.Move(temporary, file, true); return; }
+					catch (Exception e) when (cache && (e is IOException || e is UnauthorizedAccessException))
+					{
+						// Another lint is reading or replacing the cache (parallel builds: baseline.py --jobs). On
+						// Windows the replace fails while a reader holds the file, and lint exited 2 with no LINT line,
+						// a false LINT FAIL. Try again, then go on without saving: only the cache is lost.
+						if (attempt >= CacheSaveAttempts)
+						{
+							Console.Error.WriteLine("lint: cache not saved (" + e.Message + "); the next lint reads the corpus again");
+							return;
+						}
+						System.Threading.Thread.Sleep(100 * attempt);
+					}
+				}
 			}
 			finally { if (File.Exists(temporary)) File.Delete(temporary); }
 		}
@@ -413,7 +429,7 @@ namespace Niagara2Efk
 				if (entry.Error != null) report.UnreadableCorpusFiles.Add(new Effect { File = paths[i], Reader = entry.Reader, Error = entry.Error });
 				foreach (string signature in entry.Signatures) signatures.TryAdd(signature, paths[i]);
 			}
-			SaveJson(cacheFile, cache);
+			SaveJson(cacheFile, cache, cache: true);
 			report.CacheHits = hits; report.CacheMisses = misses;
 			report.CorpusFiles = paths.Length;
 			Console.WriteLine("Corpus: {0} files, {1} signatures, cache {2} hit / {3} miss, {4} unreadable", paths.Length, signatures.Count, hits, misses, report.UnreadableCorpusFiles.Count);

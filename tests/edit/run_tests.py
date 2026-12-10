@@ -903,6 +903,27 @@ class Suite:
         result = self.tool("lint", self.base, "--strict", "--catalogue", catalogue)
         contains(result.stdout, "LINT NOTE: comparison corpus incomplete (1 of 2 files unreadable)")
 
+    def lint_cache_held(self):
+        """Another lint reading the corpus cache while this one replaces it (parallel builds, baseline.py --jobs):
+        on Windows the replace fails while a reader holds the file. Lint went on to exit 2 with no LINT line, a false
+        LINT FAIL; it now retries, then goes on without saving the cache. A Python open() holds the file as that
+        reader does (no delete sharing). Elsewhere the replace succeeds and the cache is saved."""
+        self.counter += 1
+        folder = self.directory / f"lint-cache-{self.counter:03}"
+        folder.mkdir()
+        catalogue = folder / "catalogue.json"
+        catalogue.write_text(json.dumps({"effects": [{"path": str(self.base)}]}), encoding="utf-8")
+        self.tool("lint", self.base, "--catalogue", catalogue)
+        cache = folder / "lint-cache.json"
+        require(cache.is_file(), "first lint wrote no cache")
+        with cache.open("rb"):
+            result = self.tool("lint", self.base, "--catalogue", catalogue)
+        contains(result.stdout, "LINT: 1 effects")
+        contains(result.stdout, "cache 1 hit / 0 miss")
+        if os.name == "nt":
+            contains(result.stderr, "lint: cache not saved")
+        require(not list(folder.glob("lint-cache.json.*.tmp")), "temporary cache file left behind")
+
     def element_limit(self, over):
         """The runtime reads the rendering-node count with a cap of 1024 (Effekseer.Effect.cpp
         elementCountMax) and loads nothing above it. 1025 nodes either way: over, one node draws
@@ -1029,6 +1050,7 @@ class Suite:
         yield "lint_empty_folder_strict_exit_3", lambda: self.lint_empty(True, 3)
         yield "lint_strict_complete_exit_0", self.lint_strict_complete
         yield "lint_incomplete_corpus_noted", self.lint_incomplete_corpus
+        yield "lint_cache_held_by_reader", self.lint_cache_held
         yield "element_limit_1025_rendering_nodes_refused", lambda: self.element_limit(True)
         yield "element_limit_1024_rendering_nodes_pass", lambda: self.element_limit(False)
         yield "depth_offset_past_near_plane_warned", lambda: self.depth_offset(True)
