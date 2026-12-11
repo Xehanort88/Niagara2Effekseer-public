@@ -16,6 +16,7 @@
   python tools/rdcdigest/rdcdigest.py niagara ID EID [--screen] [--attr KEY] [--csv OUT]
                                                                     a Niagara sprite/mesh draw's particles: age,
                                                                     position, velocity, scale, spin, colour, params
+                                                                    (UE 5.6 / UE56-game without reflection: by layout)
   python tools/rdcdigest/rdcdigest.py dynamic ID                    render targets/depth kept draws read, as stored
   python tools/rdcdigest/rdcdigest.py exposure ID                   1x1 targets (UE eye adaptation...) after each write
   python tools/rdcdigest/rdcdigest.py clock [-c ID] [--offset B] [--cast-gap S] [--find] [--json]
@@ -37,6 +38,7 @@ import csv
 import glob
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -856,15 +858,392 @@ def niagara_vars(m, r):
     return None
 
 
+def reflected_cbuffer(m, r, name):
+    """{var: value} of the reflected vertex-shader cbuffer called `name`, or None."""
+    for cb in (((r.get('shaders') or {}).get('vs') or {}).get('cbuffers') or []):
+        if cb.get('name') == name and cb.get('vars'):
+            v = m['tables'].get('cbvars', {}).get(cb['vars'])
+            if v:
+                return next(iter(v.values()))
+    return None
+
+
+def sorted_order(store, srv, offset, n):
+    """Particle index of draw instances 0..n-1, SortedIndices[offset + i] (what the Niagara VS reads when the offset is
+    set), or None: offset -1 / 0xFFFFFFFF (unsorted), the buffer not stored, or too short."""
+    if offset in (None, -1, 0xFFFFFFFF) or not srv or not srv.get('hash') or n <= 0:
+        return None
+    p = os.path.join(store, 'blobs', 'buffers', srv['hash'] + '.bin')
+    if not os.path.exists(p):
+        return None
+    idx = np.frombuffer(open(p, 'rb').read(), '<u4')
+    return idx[offset:offset + n].astype(np.int64) if offset + n <= idx.size else None
+
+
+# UE 5.4 (UE54-game) FPrimitiveSceneShaderData: float4s per primitive in GPUScenePrimitiveSceneData (5.6 has 44). Element 0
+# .y is InstanceSceneDataOffset, 28.w InstancePayloadDataOffset, 29.w the payload float4 stride (low 24 bits).
+GPUSCENE54_PRIMITIVE_STRIDE = 42
+GPUSCENE_SRVS = ('InstanceCulling_InstanceIdsBuffer', 'Scene_GPUScene_GPUSceneInstanceSceneData',
+                 'Scene_GPUScene_GPUSceneInstancePayloadData', 'Scene_GPUScene_GPUScenePrimitiveSceneData')
+
+
+def gpuscene_order(store, r):
+    """(particle index of draw instances 0..n-1, None) or (None, why) for a Niagara mesh drawn through GPUScene
+    (VF_USE_PRIMITIVE_SCENE_DATA, UE 5.4 UE54-game): the VS takes no SortedIndices but the instance's custom data float 0
+    (NiagaraMeshVertexFactory.ush). Instance i: InstanceIdOffset (the per-instance vertex stream) + i indexes
+    InstanceCulling.InstanceIdsBuffer, whose low 24 bits are the GPUScene instance; its data0 holds PrimitiveId |
+    flags << 20 and RelativeId | custom-float count << 24; the custom floats are the last float4s of the instance's
+    payload (InstancePayloadDataOffset + RelativeId * stride). None (with why) for any other shape, and when the
+    primitive's InstanceSceneDataOffset + RelativeId does not give back the instance (another primitive layout)."""
+    vs = (r.get('shaders') or {}).get('vs') or {}
+    srv = {s.get('name'): s for s in vs.get('srvs') or []}
+    if not all(k in srv for k in GPUSCENE_SRVS):
+        return None, None                              # not a GPUScene draw
+    n = r.get('instances') or 0
+
+    def blob(sub, s, what):
+        p = s and s.get('hash') and os.path.join(store, 'blobs', sub, s['hash'] + '.bin')
+        if not p or not os.path.exists(p):
+            raise LookupError('%s not stored' % what)
+        return np.frombuffer(open(p, 'rb').read(), '<u4')
+
+    try:
+        vb = [v for v in r.get('vb') or [] if v.get('per_instance') and v.get('stride') == 4]
+        if len(vb) != 1 or vb[0].get('bound_stride'):
+            return None, 'no constant per-instance InstanceIdOffset stream'
+        off = int(blob('meshes', vb[0], 'the InstanceIdOffset stream')[0])
+        S = blob('buffers', srv['Scene_GPUScene_GPUSceneInstanceSceneData'], 'GPUSceneInstanceSceneData').reshape(-1, 4)
+        Y = blob('buffers', srv['Scene_GPUScene_GPUSceneInstancePayloadData'], 'GPUSceneInstancePayloadData').reshape(-1, 4)
+        P = blob('buffers', srv['Scene_GPUScene_GPUScenePrimitiveSceneData'], 'GPUScenePrimitiveSceneData').reshape(-1, 4)
+        if off & 0x80000000:                           # VF_TREAT_INSTANCE_ID_OFFSET_AS_PRIMITIVE_ID_FLAG
+            prim = off & 0x7fffffff
+            if (prim + 1) * GPUSCENE54_PRIMITIVE_STRIDE > P.shape[0]:
+                return None, 'primitive %d outside GPUScenePrimitiveSceneData' % prim
+            inst = int(P[prim * GPUSCENE54_PRIMITIVE_STRIDE, 1]) + np.arange(n)
+        else:
+            ids = blob('buffers', srv['InstanceCulling_InstanceIdsBuffer'], 'InstanceIdsBuffer')
+            if off + n > ids.size:
+                return None, 'InstanceIdsBuffer holds %d ids, the draw reads %d..%d' % (ids.size, off, off + n - 1)
+            if np.all(ids[off:off + n] == 0xFFFFFFFF):
+                return None, ('the InstanceIdsBuffer slots it reads are unwritten (0xFFFFFFFF) in this capture: the GPU '
+                              'reads past GPUScene there, and post-VS shows particle 0 at every instance')
+            inst = ids[off:off + n].astype(np.int64) & 0xFFFFFF
+    except LookupError as e:
+        return None, str(e)
+    if n <= 0 or inst.max() >= S.shape[0]:
+        return None, 'instance id outside GPUSceneInstanceSceneData'
+    d0 = S[inst]
+    prim, flags = d0[:, 0] & 0xFFFFF, d0[:, 0] >> 20
+    rel, ncustom = (d0[:, 1] & 0xFFFFFF).astype(np.int64), d0[:, 1] >> 24
+    if np.any(flags & 0x4 == 0) or np.any(ncustom == 0):
+        return None, 'an instance carries no custom data'
+    base = prim.astype(np.int64) * GPUSCENE54_PRIMITIVE_STRIDE
+    if base.max() + 30 > P.shape[0]:
+        return None, 'primitive outside GPUScenePrimitiveSceneData'
+    if np.any(P[base, 1].astype(np.int64) + rel != inst):
+        return None, 'InstanceSceneDataOffset + RelativeId is not the instance: not the UE 5.4 primitive layout'
+    stride = (P[base + 29, 3] & 0xFFFFFF).astype(np.int64)
+    nc4 = (ncustom.astype(np.int64) + 3) // 4
+    at = P[base + 28, 3].astype(np.int64) + rel * stride + stride - nc4
+    if np.any(stride < nc4) or at.max() >= Y.shape[0]:
+        return None, 'custom data outside GPUSceneInstancePayloadData'
+    return Y[at, 0].astype(np.int64), None
+
+
+# UE 5.6 (UE56-game: D3D12 SM 6.6, no shader reflection): (key, offset member, components) of the sprite and mesh VF
+# uniform buffers (NiagaraSpriteVertexFactory.h FNiagaraSpriteUniformParameters, NiagaraMeshVertexFactory.h
+# FNiagaraMeshUniformParameters). A sprite's Rotation is one float in degrees and its Size two floats; a mesh's
+# Rotation is a quaternion and its Scale three floats.
+UE56_SPRITE_ATTRS = (('position', 'PositionDataOffset', 3), ('velocity', 'VelocityDataOffset', 3),
+                     ('color', 'ColorDataOffset', 4), ('size', 'SizeDataOffset', 2),
+                     ('rotation', 'RotationDataOffset', 1), ('age', 'NormalizedAgeDataOffset', 1),
+                     ('random', 'MaterialRandomDataOffset', 1), ('subimage', 'SubimageDataOffset', 1),
+                     ('dyn0', 'MaterialParamDataOffset', 4), ('dyn1', 'MaterialParam1DataOffset', 4),
+                     ('dyn2', 'MaterialParam2DataOffset', 4), ('dyn3', 'MaterialParam3DataOffset', 4),
+                     ('camera_offset', 'CameraOffsetDataOffset', 1), ('uv_scale', 'UVScaleDataOffset', 2),
+                     ('pivot', 'PivotOffsetDataOffset', 2), ('facing', 'FacingDataOffset', 3),
+                     ('alignment', 'AlignmentDataOffset', 3), ('prev_position', 'PrevPositionDataOffset', 3),
+                     ('prev_velocity', 'PrevVelocityDataOffset', 3), ('prev_size', 'PrevSizeDataOffset', 2),
+                     ('prev_rotation', 'PrevRotationDataOffset', 1))
+UE56_MESH_ATTRS = (('position', 'PositionDataOffset', 3), ('velocity', 'VelocityDataOffset', 3),
+                   ('color', 'ColorDataOffset', 4), ('scale', 'ScaleDataOffset', 3),
+                   ('rotation', 'RotationDataOffset', 4), ('age', 'NormalizedAgeDataOffset', 1),
+                   ('random', 'MaterialRandomDataOffset', 1), ('subimage', 'SubImageDataOffset', 1),
+                   ('dyn0', 'MaterialParamDataOffset', 4), ('dyn1', 'MaterialParam1DataOffset', 4),
+                   ('dyn2', 'MaterialParam2DataOffset', 4), ('dyn3', 'MaterialParam3DataOffset', 4),
+                   ('camera_offset', 'CameraOffsetDataOffset', 1), ('prev_position', 'PrevPositionDataOffset', 3),
+                   ('prev_velocity', 'PrevVelocityDataOffset', 3), ('prev_scale', 'PrevScaleDataOffset', 3),
+                   ('prev_rotation', 'PrevRotationDataOffset', 4))
+# UE 5.4 NiagaraRibbonVF (UE54-game, reflected): Width and Twist are one float each; DistanceFromStart has no 'Data' in its
+# member name.
+RIBBON_ATTRS = (('position', 'Position', 3), ('velocity', 'Velocity', 3), ('color', 'Color', 4), ('width', 'Width', 1),
+                ('twist', 'Twist', 1), ('facing', 'Facing', 3), ('age', 'NormalizedAge', 1),
+                ('random', 'MaterialRandom', 1), ('dyn0', 'MaterialParam', 4), ('dyn1', 'MaterialParam1', 4),
+                ('dyn2', 'MaterialParam2', 4), ('dyn3', 'MaterialParam3', 4), ('distance', 'DistanceFromStart', 1),
+                ('u0', 'U0Override', 1), ('v0_range', 'V0RangeOverride', 2), ('u1', 'U1Override', 1),
+                ('v1_range', 'V1RangeOverride', 2), ('prev_position', 'PrevPosition', 3), ('prev_width', 'PrevWidth', 1),
+                ('prev_twist', 'PrevTwist', 1), ('prev_facing', 'PrevFacing', 3))
+
+
+def ribbon_order(store, V, srvs, r):
+    """(particle index of each point of a ribbon draw, in order along the ribbon, None), or (None, why not).
+    UE 5.4 NiagaraRibbonVertexFactory.ush: a vertex id packs a raw particle id (>> ParticleIdShift & ParticleIdMask),
+    the particle is SortedIndices[raw id], and the ribbon's raw ids run from PackedPerRibbonDataByIndex[6] to [7]
+    (Start / LastParticleId). Read for a CPU-built single ribbon only: a GPU-built one's index buffer, ribbon record
+    and indirect arguments are written by compute passes the replay re-runs, and on all 210 such draws of the UE54-game
+    captures they came back wrong (record ids far past SortedIndices, stored arguments unlike the draw's)."""
+    def read(name, sub='buffers'):
+        s = next((x for x in srvs if x.get('name', '').endswith('_' + name) and x.get('hash')), None)
+        p = s and os.path.join(store, 'blobs', sub, s['hash'] + '.bin')
+        return np.frombuffer(open(p, 'rb').read(), '<u4') if p and os.path.exists(p) else None
+    if not r.get('indices'):
+        return None, 'the draw has no indices'
+    if V.get('IndirectDrawOutputOffset') not in (None, -1, 0xFFFFFFFF):
+        return None, ('GPU-built (IndirectDrawOutputOffset %s): the replay re-runs the compute passes that write its '
+                      'index buffer and ribbon record, and they are not the game\'s' % V['IndirectDrawOutputOffset'])
+    if V.get('ShouldUseMultiRibbon'):
+        return None, 'a multi-ribbon draw (no capture has one to check the per-ribbon records against)'
+    rec, so = read('PackedPerRibbonDataByIndex'), read('SortedIndices')
+    if rec is None or rec.size < 8:
+        return None, 'the ribbon record (PackedPerRibbonDataByIndex) is not stored'
+    if so is None:
+        return None, 'SortedIndices is not stored'
+    start, last = int(rec[6]), int(rec[7])
+    if not start <= last < so.size:
+        return None, 'the ribbon record names particle ids %d..%d, SortedIndices holds %d' % (start, last, so.size)
+    ib = r.get('ib') or {}
+    p = ib.get('hash') and os.path.join(store, 'blobs', 'meshes', ib['hash'] + '.bin')
+    if p and os.path.exists(p):                        # the ids the draw itself names must be the record's
+        ids = np.frombuffer(open(p, 'rb').read(), '<u4' if ib.get('format') == 'R32_UINT' else '<u2')[:r['indices']]
+        raw = (ids.astype(np.int64) >> (V.get('ParticleIdShift') or 0)) & (V.get('ParticleIdMask') or 0)
+        if raw.size and (raw.min() < start or raw.max() > last):
+            return None, ('the index buffer names particle ids %d..%d, the ribbon record %d..%d'
+                          % (raw.min(), raw.max(), start, last))
+    V['_ribbon'], V['_ribbon_start'] = 'ribbon points %d..%d through SortedIndices' % (start, last), start
+    return so[start:last + 1].astype(np.int64), None
+
+
+def ribbon_point_vertices(store, V, r, pv, n):
+    """Post-VS vertex numbers of each ribbon point's cross-section, a list of n arrays, or None. A ribbon vertex id
+    packs the raw particle id, an interpolation step and a slice vertex; the ids with step 0 are the cross-section at
+    the particle itself. The digest stores the post-VS index buffer entry for entry with the draw's own, so the
+    post-VS vertex of each id is read from the pair, with no assumption about RenderDoc's vertex order."""
+    ib = r.get('ib') or {}
+    p = ib.get('hash') and os.path.join(store, 'blobs', 'meshes', ib['hash'] + '.bin')
+    q = pv and pv.get('index') and os.path.join(store, 'blobs', 'postvs', pv['index'] + '.bin')
+    if not p or not q or not os.path.exists(p) or not os.path.exists(q):
+        return None
+    ids = np.frombuffer(open(p, 'rb').read(), '<u4' if ib.get('format') == 'R32_UINT' else '<u2')
+    ids = ids[:r.get('indices') or 0].astype(np.int64)
+    out = np.frombuffer(open(q, 'rb').read(), '<u2' if pv.get('index_stride', 2) == 2 else '<u4').astype(np.int64)
+    if not ids.size or ids.size != out.size:
+        return None
+    uid, first = np.unique(ids, return_index=True)
+    vert = out[first] + (pv.get('base_vertex') or 0)
+    if not np.array_equal(out[first][np.searchsorted(uid, ids)], out):   # one post-VS vertex per vertex id
+        return None
+    step0 = ((uid >> (V.get('InterpIdShift') or 0)) & (V.get('InterpIdMask') or 0)) == 0
+    row = ((uid >> (V.get('ParticleIdShift') or 0)) & (V.get('ParticleIdMask') or 0)) - V['_ribbon_start']
+    return [vert[step0 & (row == j)] for j in range(n)]
+
+
+UE56_INTS = ('Offset', 'Stride', 'bLocalSpace', 'MaterialParamValidMask', 'SubImageBlendMode', 'FacingMode',
+             'ParticleAlignmentMode', 'ParticleFacingMode', 'CutoutParameters', 'AccurateMotionVectors',
+             'PixelCoverageEnabled')
+_ue56 = {}
+
+
+def ue56_layouts():
+    """{name: (size in bytes, {(register, component): member})} of the UE 5.6.1 Niagara VF uniform buffers, from the
+    source through tools/niagara/uelayout.py under the UE56-game profile (the one UE 5.6 game). None without the source
+    or without the layout tools (gameprofile, uelayout); _ue56['why'] says which."""
+    if 'L' not in _ue56:
+        tools = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for d in (tools, os.path.join(tools, 'niagara')):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+        try:
+            import gameprofile
+            import uelayout
+        except ImportError:     # a copy without tools/gameprofile.py and tools/niagara: no UE 5.6 reader
+            _ue56['L'], _ue56['why'] = None, 'no layout tools'
+            return None
+        gameprofile.select_game('UE56-game', layouts=uelayout)
+        rel = uelayout.SOURCES['NiagaraSpriteVF'][0]
+        if not (uelayout.UE / rel).exists():
+            _ue56['L'], _ue56['why'] = None, 'UE 5.6.1 source missing'
+            return None
+        uelayout.SOURCES.setdefault('NiagaraSpriteVFLoose', (rel, 'FNiagaraSpriteVFLooseParameters'))
+        out = {}
+        for ub in ('NiagaraSpriteVF', 'NiagaraMeshVF', 'NiagaraSpriteVFLoose', 'NiagaraRibbonVF'):
+            lay = uelayout.layout(ub)
+            reg, comp = max(lay)
+            out[ub] = (reg * 16 + comp * 4 + 4, lay)
+        _ue56['L'] = out
+    return _ue56['L']
+
+
+def ue56_decode(lay, raw):
+    """{member: value} of one uniform buffer: ints for offsets, strides, flags and masks, floats otherwise, and each
+    vector member also whole as a list ('DefaultPos': [x, y, z, w])."""
+    out = {}
+    for (reg, comp), name in sorted(lay.items()):
+        o = (reg * 4 + comp) * 4
+        if o + 4 > len(raw):
+            continue
+        base = name.split('.')[0].split('[')[0]
+        out[name] = struct.unpack_from('<i' if any(k in base for k in UE56_INTS) else '<f', raw, o)[0]
+        if '.' in name:
+            out.setdefault(name.split('.')[0], []).append(out[name])
+    return out
+
+
+def niagara_vars_ue56(m, r):
+    """A Niagara sprite/mesh draw's VF constants when its shaders carry no reflection (UE 5.6, UE56-game): the vertex-shader
+    cbuffer whose size is the 5.6 FNiagaraSpriteUniformParameters (596 bytes) or FNiagaraMeshUniformParameters (548),
+    decoded with that layout, and the particle buffers: the R32_FLOAT buffer SRV with an R16_FLOAT one in the next
+    register (float, half), then the next R32_UINT buffer (SortedIndices). A sprite's stride and sorted-index offset
+    live in a second uniform buffer, FNiagaraSpriteVFLooseParameters (24 bytes of constants; 60 bound): the small
+    cbuffer whose stride covers the draw's instances and every bound attribute inside the float buffer.
+    Returns (vars, attribute table, {'float', 'half', 'sorted': srv}) or None."""
+    vs = (r.get('shaders') or {}).get('vs') or {}
+    cbs, srvs = vs.get('cbuffers') or [], vs.get('srvs') or []
+    if not cbs or not all(re.fullmatch(r'cbuffer\d+', cb.get('name') or '') for cb in cbs):
+        return None                                   # reflected: niagara_vars reads it by name, or it is no VF
+    data = m['tables'].get('cbdata', {})
+    byreg = {s.get('register'): s for s in srvs if s.get('kind') == 'buffer'}
+    fl = next((s for s in srvs if s.get('kind') == 'buffer' and s.get('view_format') == 'R32_FLOAT' and
+               (byreg.get(s.get('register', -9) + 1) or {}).get('view_format') == 'R16_FLOAT'), None)
+    if fl is None:
+        return None
+    L = ue56_layouts()
+    if L is None:
+        return None
+    hl = byreg[fl['register'] + 1]
+    so = next((s for reg, s in sorted(byreg.items()) if reg > hl['register'] and s.get('view_format') == 'R32_UINT'),
+              None)
+    bufs = {'float': fl, 'half': hl, 'sorted': so}
+    nfl = (fl.get('size') or 0) // 4
+    for ub, attrs in (('NiagaraSpriteVF', UE56_SPRITE_ATTRS), ('NiagaraMeshVF', UE56_MESH_ATTRS)):
+        size, lay = L[ub]
+        cb = next((c for c in cbs if c.get('size') == size and c.get('data') in data), None)
+        if cb is None:
+            continue
+        V = ue56_decode(lay, bytes.fromhex(data[cb['data']]))
+        need = max([(V.get(o, -1) & 0x7fffffff) + k for _, o, k in attrs
+                    if V.get(o, -1) != -1 and V.get(o, -1) >= 0] or [0])
+        if ub == 'NiagaraSpriteVF':
+            n = r.get('instances') or 0
+            loose = None
+            for c in cbs:
+                if c is cb or c.get('data') not in data or not 24 <= (c.get('size') or 0) <= 64:
+                    continue
+                lv = ue56_decode(L['NiagaraSpriteVFLoose'][1], bytes.fromhex(data[c['data']]))
+                st = lv.get('NiagaraFloatDataStride') or 0
+                if st >= max(n, 1) and st * need <= nfl:
+                    loose = lv
+                    break
+            if loose is None:
+                continue
+            V.update(loose)
+            V['DefaultPosition'] = (V.get('DefaultPos') or [])[:3]
+        else:
+            V['NiagaraFloatDataStride'] = V.get('Common.NiagaraFloatDataStride', V.get('NiagaraFloatDataStride'))
+        V['_vf'] = '%s, UE 5.6 layout, cbuffer register %s matched by its size (%d bytes)' % (ub, cb.get('register'),
+                                                                                           size)
+        return V, attrs, bufs
+    return None
+
+
+def ribbon_vf_ue56(m, r):
+    """(cbuffer register, InterpCount) when an unreflected draw (UE 5.6, UE56-game) binds a vertex-shader cbuffer that is a
+    ribbon VF: the size of the 5.6 FNiagaraRibbonUniformParameters (232 bytes), InterpCount x OneOverInterpCount = 1
+    and the vertex-id shifts and masks in order. Else None. Only a guard: no UE56-game capture had a ribbon draw
+    (2026-12-06, 8923 draws), so niagara names one and does not decode it."""
+    cbs = ((r.get('shaders') or {}).get('vs') or {}).get('cbuffers') or []
+    if not cbs or not all(re.fullmatch(r'cbuffer\d+', cb.get('name') or '') for cb in cbs):
+        return None
+    L = ue56_layouts()
+    if L is None:
+        return None
+    size, lay = L['NiagaraRibbonVF']
+    at = {name: (reg * 4 + comp) * 4 for (reg, comp), name in lay.items()}
+    data = m['tables'].get('cbdata', {})
+    for cb in cbs:
+        if cb.get('size') != size or cb.get('data') not in data:
+            continue
+        raw = bytes.fromhex(data[cb['data']])
+        if len(raw) < size:
+            continue
+        count, pshift, pmask, ishift, imask, smask = (struct.unpack_from('<i', raw, at[k])[0] for k in (
+            'InterpCount', 'ParticleIdShift', 'ParticleIdMask', 'InterpIdShift', 'InterpIdMask', 'SliceVertexIdMask'))
+        inv = struct.unpack_from('<f', raw, at['OneOverInterpCount'])[0]
+        if 1 <= count <= 64 and abs(inv * count - 1) < 1e-4 and 0 <= ishift < pshift <= 24 and pmask > 0 and                 all(x >= 0 and x & (x + 1) == 0 for x in (pmask, imask, smask)):
+            return cb.get('register'), count
+    return None
+
+
 def niagara_data(store, m, r):
-    """(cbuffer vars, {key: float32 array (particles, components)}) of a Niagara sprite/mesh draw's particles, read
+    """(cbuffer vars, {key: float32 array (particles, components)}) of a Niagara sprite/mesh/ribbon draw's particles, read
     from the particle buffers bound to its vertex shader. The data is SoA: component c of particle i is at
     buffer[(offset + c) * NiagaraFloatDataStride + i]. An offset of -1 means the attribute is not bound (the
-    cbuffer's Default* value applies); one with the top bit set reads the half buffer at the same stride."""
+    cbuffer's Default* value applies); one with the top bit set reads the half buffer at the same stride.
+    Without reflection (UE 5.6, UE56-game) the buffers are found by layout (niagara_vars_ue56) and row i is the draw's
+    instance i: particle SortedIndices[SortedIndicesOffset + i] when that offset is set, as the 5.6 VS reads it.
+    Reflected (UE 5.4, UE54-game) rows are draw instances too: a sprite reads its stride, offset and buffers from
+    NiagaraSpriteVFLooseParameters and its order from SortedIndices; a mesh drawn through GPUScene takes each
+    instance's particle index from the GPUScene custom data (gpuscene_order), any other mesh from SortedIndices.
+    V['_sorted'] says which order the rows are in; V['_unsorted'] why they stayed in particle-buffer order.
+    A reflected ribbon (one draw instance) gives one row per ribbon point, in order along the ribbon (ribbon_order,
+    V['_ribbon']); when that cannot be read there are no rows and V['_refused'] says why."""
     V = niagara_vars(m, r)
+    attrs, order = NIAGARA_ATTRS, None
     if V is None:
-        return None, None
-    srvs = ((r.get('shaders') or {}).get('vs') or {}).get('srvs') or []
+        found = niagara_vars_ue56(m, r)
+        if found is None:
+            return None, None
+        V, attrs, srv = found
+        attrs = tuple((key, off[:-len('DataOffset')], k) for key, off, k in attrs)
+        srvs = [dict(srv['float'], name='NiagaraParticleDataFloat'), dict(srv['half'], name='NiagaraParticleDataHalf')]
+        so = V.get('SortedIndicesOffset', V.get('Common.SortedIndicesOffset', -1))
+        order = sorted_order(store, srv['sorted'], so, r.get('instances') or 0)
+        if order is not None:
+            V['_sorted'] = 'SortedIndices from %d' % so
+    else:
+        srvs = ((r.get('shaders') or {}).get('vs') or {}).get('srvs') or []
+        V = dict(V)                                    # never write into the digest's cached cbuffer table
+        n = r.get('instances') or 0
+        sorted_srv = next((s for s in srvs if s.get('name', '').endswith('_SortedIndices')), None)
+        loose = reflected_cbuffer(m, r, 'NiagaraSpriteVFLooseParameters')
+        if reflected_cbuffer(m, r, 'NiagaraSpriteVF') is not None and loose is not None:
+            # UE 5.x sprite: stride, sorted-index offset and the particle buffers sit in the loose uniform buffer;
+            # Size is two floats, Rotation one (degrees)
+            V.update(loose)
+            V['DefaultPosition'] = (V.get('DefaultPos') or [])[:3]
+            attrs = tuple((key, off[:-len('DataOffset')], k) for key, off, k in UE56_SPRITE_ATTRS)
+        ribbon, rloose = (reflected_cbuffer(m, r, 'NiagaraRibbon' + x) for x in ('VF', 'VFLooseParameters'))
+        if ribbon is not None and rloose is not None:
+            # UE 5.x ribbon: one draw instance; its points are the ribbon record's particles (ribbon_order)
+            V = dict(ribbon, **rloose)
+            V['DistanceFromStartDataOffset'] = V.get('DistanceFromStartOffset', -1)
+            attrs = RIBBON_ATTRS
+            order, why = ribbon_order(store, V, srvs, r)
+            if order is None:
+                V['_refused'] = 'ribbon not decoded: ' + why
+                return V, {}
+            n = len(order)
+        elif 'SortedIndicesOffset' in V:
+            order, why = gpuscene_order(store, r)
+            if order is not None:
+                V['_sorted'] = 'GPUScene instance custom data'
+            elif why:
+                V['_unsorted'] = 'GPUScene particle index not read (%s)' % why
+            else:
+                order = sorted_order(store, sorted_srv, V['SortedIndicesOffset'], n)
+                if order is not None:
+                    V['_sorted'] = 'SortedIndices from %d' % V['SortedIndicesOffset']
+                elif V['SortedIndicesOffset'] not in (-1, 0xFFFFFFFF):
+                    V['_unsorted'] = 'SortedIndicesOffset %s, SortedIndices not stored' % V['SortedIndicesOffset']
 
     def buffer(kind):
         s = next((x for x in srvs if x['name'].endswith('NiagaraParticleData' + kind) and x.get('hash')), None)
@@ -874,9 +1253,17 @@ def niagara_data(store, m, r):
         return np.frombuffer(open(p, 'rb').read(), '<f4' if kind == 'Float' else '<f2')
 
     bufs = {False: buffer('Float'), True: buffer('Half')}
-    stride, n = V.get('NiagaraFloatDataStride') or 0, r.get('instances') or 0
+    stride = V.get('NiagaraFloatDataStride') or 0
+    n = len(order) if '_ribbon' in V else r.get('instances') or 0
+    if order is not None and stride and order.max() >= stride:
+        if '_ribbon' in V:                             # no instance order to fall back to
+            V['_refused'] = 'ribbon not decoded: %s gave particle %d, past the buffer stride %d' % (
+                V.pop('_ribbon'), order.max(), stride)
+            return V, {}
+        V['_unsorted'] = '%s gave particle %d, past the buffer stride %d' % (V.pop('_sorted'), order.max(), stride)
+        order = None
     out = {}
-    for key, stem, k in NIAGARA_ATTRS:
+    for key, stem, k in attrs:
         off = V.get(stem + 'DataOffset')
         if off is None or off == -1:
             continue
@@ -885,10 +1272,49 @@ def niagara_data(store, m, r):
         off &= 0x7fffffff
         if src is None or stride <= 0 or n <= 0:
             continue
-        idx = (off + np.arange(k))[:, None] * stride + np.arange(n)[None, :]
+        cols = np.arange(n)[None, :] if order is None else order[None, :]
+        idx = (off + np.arange(k))[:, None] * stride + cols
         if idx.max() < src.size:
             out[key] = src[idx].T.astype(np.float32)
+    if out:                                            # reflected (UE54-game) emitters replay as fills too
+        junk = fill_pattern(bufs[False])
+        if not junk and out:           # the part the draw reads can be a fill where the rest of the buffer is not
+            junk = fill_pattern(np.concatenate([v.ravel() for v in out.values()]))
+            junk = junk and 'in the values this draw reads, ' + junk
+        if junk:
+            V['_junk'] = junk
     return V, out
+
+
+def fill_pattern(buf):
+    """A description when a float particle buffer holds a fill pattern instead of particles, else None. UE56-game and UE54-game
+    replays hand some GPU emitters such buffers, and post-VS reads them too: 0.34677 or 0.40010 in every float, 48
+    values 0.0605 + 0.1 k in 9216 floats (NormalizedAge 8.56), 14 values on a 1/7 step in 4096 (UE56-game); 103 values
+    0.01295 + 0.02 k, 436 values 0.00069 + 0.005 k (UE54-game). Flagged: 64 or more floats that hold one value, or values
+    all on one step s from an offset c that is not a multiple of s, with s >= 0.05, or s >= 0.0002 when at least 8
+    distinct values sit on it (2 or 3 values fit any fine step: UE56-game CPU draws did). Values that are multiples of
+    their step (round numbers, integers) are taken as real data. Values closer than 0.00005 count as one: a wider
+    merge read an UE54-game mesh fill, 0.000315 + 0.0005 k, as 'one value (0.072815)'."""
+    if buf is None or buf.size < 64 or not np.all(np.isfinite(buf)):
+        return None
+    v = np.unique(buf.astype(np.float64))
+    if v.size > 4096:
+        return None
+    group = np.concatenate([[0], np.cumsum(np.diff(v) > 5e-5)])   # float32 noise must not split one lattice value
+    u = np.array([v[group == g].mean() for g in range(int(group[-1]) + 1)])
+    if u.size == 1:
+        return 'one value (%.6g) throughout' % u[0]
+    step = float(np.min(np.diff(u)))
+    if step < 0.0002 or (step < 0.05 and u.size < 8):   # a few values fit any fine step
+        return None
+    k = np.round((u - u[0]) / step)
+    step = float(np.sum((u - u[0]) * k) / np.sum(k * k))   # the smallest gap carries float32 noise: fit the step
+    k = np.round((u - u[0]) / step)
+    c = float(np.mod(u[0], step))
+    if np.max(np.abs(u - u[0] - k * step)) > 0.02 * step or min(c, step - c) < 0.01 * step:
+        return None
+    return '%d distinct values in %d floats, every one %.4g + %.4g k (%.4g..%.4g)' % (u.size, buf.size, c, step,
+                                                                                   u[0], u[-1])
 
 
 def quat_degrees(a, b):
@@ -901,7 +1327,18 @@ def niagara(args):
     r = find_row(m, args.eid, args.capture)
     V, a = niagara_data(args.store, m, r)
     if V is None:
-        sys.exit('eid %d: no Niagara vertex-factory constant buffer (not a Niagara sprite or mesh draw)' % args.eid)
+        cbs = ((r.get('shaders') or {}).get('vs') or {}).get('cbuffers') or []
+        if cbs and all(re.fullmatch(r'cbuffer\d+', cb.get('name') or '') for cb in cbs) and ue56_layouts() is None:
+            sys.exit('eid %d: no shader reflection, and the UE 5.6.1 source that gives the Niagara VF layout is not '
+                     'there (out/ue-src-5.6.1, gameprofile UE56-game)' % args.eid)
+        rib = ribbon_vf_ue56(m, r)
+        if rib:
+            sys.exit('eid %d: a UE 5.6 Niagara ribbon (cbuffer register %s, InterpCount %d) without shader reflection: '
+                     'not decoded, no capture had one to build the reader against until this one' % ((args.eid,) + rib))
+        sys.exit('eid %d: no Niagara vertex-factory constant buffer (not a Niagara sprite, mesh or ribbon draw)'
+                 % args.eid)
+    if V.get('_refused'):
+        sys.exit('eid %d: %s' % (args.eid, V['_refused']))
     if not a:
         sys.exit('eid %d: particle data not stored, or no attribute is bound' % args.eid)
     n = next(iter(a.values())).shape[0]
@@ -909,13 +1346,54 @@ def niagara(args):
     print('%s eid %d: %d particle(s), stride %s, %s space, DeltaSeconds %.4f, DefaultPosition %s' % (
         args.capture, args.eid, n, V.get('NiagaraFloatDataStride'), 'local' if V.get('bLocalSpace') else 'world',
         dt, ' '.join('%.6g' % x for x in V.get('DefaultPosition') or [])))
+    if '_vf' in V:
+        print('no shader reflection: %s; rows in draw-instance order%s' % (
+            V['_vf'], ' (%s)' % V['_sorted'] if V.get('_sorted') else ''))
+    elif V.get('_ribbon'):
+        print('ribbon: one row per ribbon point, in order along the ribbon (%s); the VS draws %s sub-segment(s) '
+              'between neighbours' % (V['_ribbon'], V.get('InterpCount')))
+    elif V.get('_sorted'):
+        print('rows in draw-instance order (%s)' % V['_sorted'])
+    elif V.get('_unsorted'):
+        print('NOTE: rows in particle-buffer order, which may not be the draw\'s instance order: %s' % V['_unsorted'])
+    if '_junk' in V:
+        print('WARNING: the float particle buffer is a fill pattern, %s: this replay did not keep the emitter '
+              'particle data (post-VS reads the same); measure this draw from another capture' % V['_junk'])
+    if 'age' in a and '_junk' not in V:
+        out_ = int(np.sum((a['age'][:, 0] < 0) | (a['age'][:, 0] > 1.0001)))
+        if out_:
+            print('NOTE: NormalizedAge is outside 0..1 for %d of %d particle(s): the renderer may bind another attribute '
+                  'to it, or the replay kept no data for this emitter; check against post-VS or footage before dating '
+                  'by it' % (out_, n))
+    tile = V.get('SystemLWCTile')
+    if isinstance(tile, list) and any(tile[:3]) and not V.get('bLocalSpace'):
+        print('NOTE: SystemLWCTile %s: a world-space emitter in a large-world tile, so the world position is the '
+              'position here + tile x 2097152 (UE_LWC_RENDER_TILE_SIZE); positions are printed as stored'
+              % ' '.join('%g' % x for x in tile[:3]))
+    blend = V.get('PixelCoverageColorBlend')
+    if V.get('PixelCoverageEnabled') and blend and any(blend):
+        print('NOTE: PixelCoverage is on (colour blend %s): the VS draws a sprite under 2 px enlarged to 2 px, and under '
+              '1 px with those colour channels x coverage^2, so its drawn colour is below the colour column (the drawn '
+              'one is post-VS TEXCOORD0 on UE54-game and UE56-game) and its --screen size is the enlarged quad'
+              % ' '.join('%g' % x for x in blend[:4]))
     print('bound: ' + ', '.join(a))
-    spin = quat_degrees(a['rotation'], a['prev_rotation']) / dt if dt and 'rotation' in a and 'prev_rotation' in a \
-        else None
+    spin = None
+    if dt and 'rotation' in a and 'prev_rotation' in a:
+        spin = (quat_degrees(a['rotation'], a['prev_rotation']) if a['rotation'].shape[1] == 4 else
+                np.abs(a['rotation'][:, 0] - a['prev_rotation'][:, 0])) / dt   # a UE 5.6 sprite: degrees
     box = None
     if args.screen:
-        _, _, f = postvs_data(args.store, m, r)
-        if f is None or f.shape[0] != n:
+        pv, _, f = postvs_data(args.store, m, r)
+        verts = ribbon_point_vertices(args.store, V, r, pv, n) if '_ribbon' in V and f is not None else None
+        if verts is not None:
+            px, py, _ = screen_of(f[0, :, 0:4], r['viewport'])
+            box = []
+            for vv in verts:                           # a cross-section with a vertex behind the camera has no box
+                ok = vv.size >= 2 and vv.max() < f.shape[1] and bool(np.all(f[0, vv, 3] > 0))
+                box.append((float(np.ptp(px[vv])), float(np.ptp(py[vv]))) if ok else None)
+            print("--screen: a ribbon point's box is that of its cross-section vertices (%s per point); a flat "
+                  "ribbon's drawn width is hypot(w, h)" % '/'.join(str(k) for k in sorted({len(vv) for vv in verts})))
+        elif f is None or f.shape[0] != n:
             print('--screen: no post-VS data with one entry per particle for this draw')
         else:
             px, py, _ = screen_of(f[..., 0:4], r['viewport'])
@@ -930,6 +1408,8 @@ def niagara(args):
             sys.exit('attribute %s not bound (have %s)' % (args.attr, ', '.join(a)))
         extra = a[args.attr]
 
+    size_key = next((k for k in ('scale', 'size', 'width') if k in a), None)   # mesh, sprite, ribbon
+
     def v3(key, i):
         return ' '.join('%8.2f' % x for x in a[key][i]) if key in a else ''
     print('  %3s %5s %-26s %7s %-26s %-17s %8s %-23s%s%s' % (
@@ -939,7 +1419,7 @@ def niagara(args):
         print('  %3d %5s %-26s %7s %-26s %-17s %8s %-23s%s%s' % (
             i, '%.3f' % a['age'][i, 0] if 'age' in a else '', v3('position', i),
             '%7.2f' % float(np.linalg.norm(a['velocity'][i])) if 'velocity' in a else '', v3('velocity', i),
-            ' '.join('%5.2f' % x for x in a['scale'][i]) if 'scale' in a else '',
+            ' '.join('%5.2f' % x for x in a[size_key][i]) if size_key else '',
             '%.1f' % spin[i] if spin is not None else '',
             ' '.join('%5.2f' % x for x in a['color'][i]) if 'color' in a else '',
             ('  %5.1f x %5.1f' % box[i] if box[i] else '  behind camera') if box else '',
@@ -1139,6 +1619,23 @@ def clock(args):
         return
     rows = sorted(({'capture': c, 'eid': e, 'clock': struct.unpack_from('<f', raw, args.offset)[0]} for c, e, raw in views
                    if len(raw) >= args.offset + 4), key=lambda r: r['clock'])
+    # Another engine's View keeps its GameTime elsewhere: TS (UE 4.27) at the BD2 default read 0.0123 for three
+    # captures and put eight in one cast, with no error (2026-12-05). A game clock in battle is seconds into the level
+    # and differs in every captured frame. A few equal pairs are copies of one capture (one skill's sphere_r5 / r6: same
+    # size, time and draws), warned; equal values for half the pairs or more mean the offset is not a clock.
+    bad = [r['capture'] for r in rows if not math.isfinite(r['clock']) or r['clock'] <= 1.0]
+    same = [(a['capture'], b['capture']) for a, b in zip(rows, rows[1:]) if abs(b['clock'] - a['clock']) < 1e-5]
+    if same and not bad and 2 * len(same) < len(rows) - 1:
+        print('WARNING: %s read the same game time: the same frame captured or digested twice?' %
+              ', '.join('%s = %s' % p for p in same), file=sys.stderr)
+    elif bad or same:
+        why = []
+        if bad:
+            why.append('%d capture(s) read 1 s or less or not a number (%s)' % (len(bad), ', '.join(bad[:4])))
+        if same:
+            why.append('%d pair(s) of captures read the same value (%s)' % (len(same), ', '.join('%s = %s' % p for p in same[:3])))
+        sys.exit('NOT A CLOCK at offset %d: %s. The View buffer keeps GameTime at another byte in this engine: run '
+                 'clock --find, or pass --offset (BD2 2136, OT2 2232, TS 2280).' % (args.offset, '; '.join(why)))
     cast = 0
     for i, r in enumerate(rows):
         r['step'] = None if i == 0 else r['clock'] - rows[i - 1]['clock']
@@ -1305,7 +1802,8 @@ def main():
     p = sub.add_parser('niagara')
     p.add_argument('capture')
     p.add_argument('eid', type=int)
-    p.add_argument('--screen', action='store_true', help="join each particle's post-VS screen box")
+    p.add_argument('--screen', action='store_true',
+                   help="join each particle's post-VS screen box (a ribbon point's: its cross-section)")
     p.add_argument('--attr', help='also print this attribute (e.g. dyn1, random, subimage)')
     p.add_argument('--csv')
     p.add_argument('--limit', type=int, default=40)
@@ -1319,7 +1817,7 @@ def main():
     p.set_defaults(fn=exposure)
     p = sub.add_parser('clock', help='game clock of each capture, from its UE View buffer')
     p.add_argument('-c', '--capture', action='append', help='only these capture ids (repeatable; default all)')
-    p.add_argument('--offset', type=int, default=2136, help='byte offset of the clock (default 2136: UE 4.23, BD2; --find for another engine)')
+    p.add_argument('--offset', type=int, default=2136, help='byte offset of the clock (default 2136: UE 4.23, BD2; OT2 2232, TS 2280; --find for another engine)')
     p.add_argument('--cast-gap', type=float, default=3.0, help='a step over this many seconds starts a new cast (default 3)')
     p.add_argument('--find', action='store_true', help='list the offsets that rise through the captures')
     p.add_argument('--json', action='store_true')
