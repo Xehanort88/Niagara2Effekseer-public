@@ -78,7 +78,21 @@ def setup(work, draft_indented=True, overlay=True):
     return src, draft, export
 
 
+def look(work, src, **verdicts):
+    """A look file for the round's twin and HDR effect; verdicts override, e.g. hdr={'edge': 'CUT'}."""
+    d = src / 'effects/Edited/G/Fx/r1'
+    said = {'ldr': {'edge': 'OK'}, 'hdr': {'edge': 'OK', 'footage': 'PASS'}}
+    said.update(verdicts)
+    f = work / 'look.json'
+    f.write_text(json.dumps({'version': 1, 'effects': {
+        F.sha(d / ('Fx-r2-%s.efkefc' % k)): {p: {'verdict': v} for p, v in e.items()} for k, e in said.items()}}), encoding='utf-8')
+    return f
+
+
 def final(work, src, draft, export, *extra, ids=(2, 3)):
+    if '--look' not in extra and '--bare' not in extra and (src / 'effects/Edited/G/Fx/r1').is_dir():
+        extra += ('--look', str(look(work, src)))
+    extra = [x for x in extra if x != '--bare']
     out = io.StringIO()
     with redirect_stdout(out):
         code = F.main(['--ids', *map(str, ids), '--game', 'G', '--source', str(src), '--draft', str(draft),
@@ -158,6 +172,43 @@ def main():
     code, out = final(work / 'e', src, draft, export, '--apply')
     check('final: an Animations.json it cannot reproduce is refused', code == 2 and 'not touching it' in out
           and snapshot(src, draft, export) == before, out)
+
+    # the look: no final without a check of these very files
+    src, draft, export = setup(work / 'h')
+    before = snapshot(src, draft, export)
+    go = lambda *x: final(work / 'h', src, draft, export, *x)
+    code, out = go('--bare')
+    check('final: a plan without a look file says --apply would be refused', code == 0 and 'would be REFUSED' in out, out)
+    code, out = go('--bare', '--apply')
+    check('final: a round nobody checked is refused, naming both checks', code == 2 and 'no edge check' in out
+          and 'no footage check' in out and snapshot(src, draft, export) == before, out)
+    code, out = go('--bare', '--apply', '--look-accepted', 'looks good', '--no-footage', 'none')
+    check('final: an acceptance does not replace a check nobody ran', code == 2 and 'no edge check' in out, out)
+    bad = lambda **v: ('--look', str(look(work / 'h', src, **v)), '--apply')
+    code, out = go(*bad(hdr={'edge': 'CUT', 'footage': 'PASS'}))
+    check('final: a cut effect is refused', code == 2 and 'edge CUT' in out and snapshot(src, draft, export) == before, out)
+    code, out = go(*bad(hdr={'edge': 'OK', 'footage': 'FAIL'}))
+    check('final: a round off its footage is refused', code == 2 and 'footage FAIL' in out, out)
+    code, out = go(*bad(hdr={'edge': 'TOO FEW CASTS', 'footage': 'PASS'}), '--look-accepted', 'fine')
+    check('final: too few casts is no check, accepted or not', code == 2 and 'TOO FEW CASTS' in out, out)
+    good = look(work / 'h', src)
+    hdr = src / 'effects/Edited/G/Fx/r1/Fx-r2-hdr.efkefc'
+    old = hdr.read_bytes()
+    hdr.write_bytes(old + b'\0\0rebuilt')
+    code, out = go('--look', str(good), '--apply')
+    check('final: a check of an earlier build does not count', code == 2 and 'no edge check' in out, out)
+    hdr.write_bytes(old)
+    code, out = go(*bad(hdr={'edge': 'OK'}), '--no-footage', 'no video of this skill')
+    check('final: a stated lack of footage is taken', code == 0 and 'FINAL OK' in out
+          and 'footage: none (no video of this skill)' in out, out)
+    src, draft, export = setup(work / 'i')
+    code, out = final(work / 'i', src, draft, export, '--look', str(look(work / 'i', src, hdr={'edge': 'OK', 'footage': 'FAIL'})),
+                      '--look-accepted', 'I like it brighter', '--apply')
+    rec = json.loads((work / 'i/finals.jsonl').read_text(encoding='utf-8').splitlines()[-1])
+    check('final: a FAIL the user accepts goes through, with their words on record', code == 0
+          and rec['look_accepted'] == 'I like it brighter' and any('footage FAIL' in x for x in rec['look']), (out, rec))
+    code, out = final(work / 'i', src, draft, export, '--bare', '--apply')
+    check('final: a round already in both places needs no look file', code == 0 and 'already there: kept' in out, out)
 
     # one entry per line is kept as such
     src, draft, export = setup(work / 'f', draft_indented=False)

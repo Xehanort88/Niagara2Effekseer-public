@@ -82,6 +82,26 @@ def manifests(store, only=None):
         yield cid, json.load(open(p))
 
 
+FROZEN_FILE = 'frozen.json'
+
+
+def frozen_captures(store):
+    """{capture id: note} of the captures of a store declared taken while the game was frozen (<store>/frozen.json,
+    {"captures": {id: note}}; written by capture-intake's `intake.py frozen`). A capture stalls the game for about half
+    a second, and the next capture of the cast shows the particles owed meanwhile; under the enemy-control mods' freeze
+    the world moves about 0.00005 s in that time, so nothing is owed (one skill, 2026-12-15: gaps of 5, 8 and 11 whole
+    frames between the captures of one cast). Nothing in a capture says it was frozen, so it is declared, never guessed.
+    No file: {}. A malformed file is an error, not an empty list."""
+    p = os.path.join(store, FROZEN_FILE)
+    if not os.path.isfile(p):
+        return {}
+    with open(p, encoding='utf-8') as f:
+        caps = json.load(f).get('captures')
+    if not isinstance(caps, dict):
+        sys.exit('%s: needs {"captures": {id: note}}' % p)
+    return caps
+
+
 # ---- digest ----------------------------------------------------------------------------------------------------
 def ps_list_file(path, store):
     """A plain checksum list for rd_digest.py, from a list file or a ShaderIndex.csv."""

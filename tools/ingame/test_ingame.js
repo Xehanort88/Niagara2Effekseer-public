@@ -9,7 +9,7 @@
 // so these are not live-game checks. --no-chrome skips the run cases.
 // --project adds live cases in that game (read-only, stock animation 3): a clean
 // run, then each failure path forced inside the real game (broken effect file,
-// engine exception, page error, animation cut off by --max-frames and
+// engine exception, engine error while the battle opens, page error, animation cut off by --max-frames and
 // --capture-seconds), --max-frames counting game frames when browser frames
 // run faster, a capture rerun over stale frames compared live, and
 // --preload-id (the project must run plugins/ReactorEffectPreload.js).
@@ -113,6 +113,29 @@ test('verdict_reports_job_limits', () => {
 });
 test('verdict_stalled_game_fails', () => { const r = okTime(); r.cold.ended = false; r.cold.stalled = true; assert.deepStrictEqual(verdict(r).failures, ['cold play: the game stopped updating (no new game frame for 600 browser frames)']); });
 test('verdict_capture_not_ended_fails', () => { const r = okCap(); r.capture.ended = false; assert.strictEqual(verdict(r).status, 'fail'); });
+// 2026-12-12: an aura that loops by design read INSTALL FAIL on every install: --endless
+test('verdict_endless_not_ended_ok', () => {
+  const r = { ...okTime(), endlessRequested: true }; r.cold.ended = false; r.warm.ended = false;
+  assert.strictEqual(verdict(r).status, 'ok');
+  const c = { ...okCap(), endlessRequested: true }; c.capture.ended = false;
+  assert.strictEqual(verdict(c).status, 'ok');
+});
+test('verdict_endless_ended_warns', () => {
+  const v = verdict({ ...okTime(), endlessRequested: true });
+  assert.strictEqual(v.status, 'warn'); assert.match(v.warnings.join(), /cold play: --endless, but the animation ended/);
+  const c = verdict({ ...okCap(), endlessRequested: true });
+  assert.strictEqual(c.status, 'warn'); assert.match(c.warnings.join(), /capture: --endless, but the animation ended/);
+});
+test('verdict_endless_keeps_other_failures', () => {
+  const r = { ...okTime(), endlessRequested: true, missingEffectFiles: ['/effects/Texture/x.png'] }; r.cold.ended = false; r.warm.ended = false;
+  assert.match(verdict(r).failures.join(), /effect resources not found/);
+  const s = { ...okTime(), endlessRequested: true }; s.cold.ended = false; s.cold.stalled = true;
+  assert.match(verdict(s).failures.join(), /the game stopped updating/);
+  const n = { ...okTime(), endlessRequested: true }; n.warm.requestToStartMs = null; n.warm.ended = false;
+  assert.match(verdict(n).failures.join(), /warm play: animation never started/);
+  const l = { ...okTime(), endlessRequested: true }; l.cold.loadErr = true; l.cold.ended = false;
+  assert.match(verdict(l).failures.join(), /cold play: effect failed to load/);
+});
 test('verdict_capture_never_started_fails', () => assert.strictEqual(verdict(okCap(-1)).status, 'fail'));
 test('verdict_empty_result_fails', () => assert.strictEqual(verdict({ tag: 'x' }).status, 'fail'));
 test('verdict_load_pending_fails', () => {
@@ -576,9 +599,28 @@ if (opts.project && !opts.noChrome) {
     const { lines } = runjs('live-page', P, ['--ids', ID, '--prepare', 'throw new Error("injected prepare error");'], 1);
     assert.match(lines[0].failures.join(), /page error: .*injected prepare error/);
   });
+  // 2026-12-15: VisuStella's BattleCore reads the map while the battle opens; started from the title there was none.
+  test('live_battle_that_reads_the_map_plays', () => {
+    const reads = 'const b1 = Game_Map.prototype.battleback1Name; Game_Map.prototype.battleback1Name = function () { $gamePlayer.regionId(); return b1.call(this); };';
+    const { lines } = runjs('live-map', P, ['--ids', ID, '--prepare', reads], 0);
+    assert.deepStrictEqual([lines[0].status, lines[0].cold.ended], ['ok', true]);
+  });
+  test('live_engine_error_at_battle_start_says_so', () => {
+    const t0 = Date.now();
+    const { lines } = runjs('live-battlestop', P, ['--ids', ID, '--prepare',
+      'Spriteset_Battle.prototype.update = function () { throw new Error("injected battle start error"); };'], 1);
+    assert.match(lines[0].failures.join(), /page error: .*stopped while the battle opened.*injected battle start error/);
+    assert.ok(!lines[0].timeout && Date.now() - t0 < 120000, 'the job waited for its timeout');
+  });
   test('live_max_frames_cut_off_fails', () => {
     const { lines } = runjs('live-maxframes', P, ['--ids', ID, '--max-frames', '20'], 1);
     assert.match(lines[0].failures.join(), /cold play: animation did not end within 20 game frames/);
+  });
+  // the same cut-off with --endless: the run passes, and the result says it was asked for
+  test('live_endless_cut_off_ok', () => {
+    const { lines } = runjs('live-endless', P, ['--ids', ID, '--max-frames', '20', '--endless'], 0);
+    assert.strictEqual(lines[0].endlessRequested, true);
+    assert.strictEqual(lines[0].status, 'ok', JSON.stringify(lines[0].failures.concat(lines[0].warnings)));
   });
   // --max-frames counts game frames, not browser frames. Dropping every other
   // update gives two browser frames per game frame (as a 120 Hz display does);

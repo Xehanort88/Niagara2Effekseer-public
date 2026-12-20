@@ -2,6 +2,7 @@
 """Copy a final round out of the test project: into the draft game project and into an effects backup folder.
 
     python tools/install/final.py --ids 1973 1974 --game G [--folder MyEffect] [--apply]
+        --look look.json [--look-accepted "<the user's words>"] [--no-footage "<why there is none>"]
         [--source "../ASSEMBLER TEST PROJECT"] [--draft "../REACTOR DRAFT PROJECT"]
         --export <backup folder>
 
@@ -20,6 +21,12 @@ An effect called final is installed in the draft game project and copied to <exp
   3. the backup: <export>/<game>/<folder>/ holds the effects directly and their resources in the folders they name
      (Texture/, Materials/, Model/), and README.txt lists each effect with its ids (a README.txt this tool did not
      write is left alone). Refused: a file there that differs.
+  4. the look: every effect needs a look file (tools/ingame/lookcheck.py) that holds this very file's sha256, with
+     the edge check OK and, for the effect the player sees (an HDR effect, or one that is no HDR effect's twin), the
+     footage check PASS. Refused otherwise: one effect was final with a build-up 2-3.5 x too bright on screen, never put
+     beside its footage (2026-12-19). A CUT or FAIL the user has seen and wants anyway takes --look-accepted with
+     their words; a skill with no footage takes --no-footage with the reason. A missing check takes neither. A round
+     that is already in both places needs none.
 Every file written is read back against the source. Without --apply it only prints the plan. With --apply, a failure
 removes the files this run made and puts Animations.json back; Animations.json is re-read just before it is written
 and the write is refused if it changed meanwhile (another session, or the editor). Each run that writes is recorded
@@ -88,7 +95,7 @@ def gather(source, ids):
             continue
         d = json.loads(side.read_text(encoding='utf-8'))
         folder = str(PurePosixPath(x['name']).parent)
-        twin = d.get('fallback')
+        twin = x['fallback'] = d.get('fallback')
         if twin and folder + '/' + twin not in names:
             problems.append('%s is an HDR effect whose twin %s is not among --ids: give its animation too'
                             % (x['name'], twin))
@@ -102,7 +109,7 @@ def gather(source, ids):
         if not f.is_file():
             problems.append('%s is not on disk' % f)
             continue
-        x['file'] = rel
+        x['file'], x['path'] = rel, f
         folder = PurePosixPath(x['name']).parent
         files[rel], owner[rel] = f, folder
         side = eff_dir / (x['name'] + '.hdr.json')
@@ -181,6 +188,37 @@ def readme(folder, game, rows, date):
     return '\n'.join(lines) + '\n'
 
 
+def look_problems(effects, looks, accepted, no_footage):
+    """(problems, lines): what the look files lack for the effects the animations play, and one line per effect."""
+    have = {}
+    for f in looks or []:
+        for k, v in json.loads(Path(f).read_text(encoding='utf-8')).get('effects', {}).items():
+            have.setdefault(k, {}).update(v)
+    twins = {str(PurePosixPath(x['name']).parent) + '/' + (x.get('fallback') or '') for x in effects if x['hdr']}
+    problems, lines = [], []
+    for x in effects:
+        if x['id'] is None:
+            continue
+        e = have.get(sha(x['path']), {})
+        parts = ['edge'] + ([] if x['name'] in twins else ['footage'])
+        said = []
+        for part in parts:
+            v = (e.get(part) or {}).get('verdict')
+            said.append('%s %s' % (part, v or 'not checked'))
+            if v in ('OK', 'PASS'):
+                continue
+            if v in ('CUT', 'FAIL'):
+                if not accepted:
+                    problems.append('%s: %s %s: fix it, or --look-accepted with the user\'s words' % (x['name'], part, v))
+            elif part == 'footage' and v is None and no_footage:
+                said[-1] = 'footage: none (%s)' % no_footage
+            else:
+                problems.append('%s: no %s check of this file (%s): tools/ingame/lookcheck.py %s --out <look.json>'
+                                % (x['name'], part, v or 'not checked', part))
+        lines.append('%s: %s' % (x['name'], ', '.join(said)))
+    return problems, lines
+
+
 def run(a):
     source, draft = Path(a.source), Path(a.draft)
     effects, files, owner = gather(source, a.ids)
@@ -222,6 +260,16 @@ def run(a):
                                                   sum(k == 'same' for *_, k in plan)))
     rows = [(Path(x['file']).name, x['id'], ids.get(x['id']),
              'HDR' if x['hdr'] else ('companion' if x['id'] is None else 'twin / ordinary')) for x in effects]
+    written = bool(new) or any(k == 'new' for *_, k in draft_plan + export_plan)
+    problems, look = look_problems(effects, a.look, a.look_accepted, a.no_footage)
+    for ln in look:
+        print('  look: ' + ln)
+    if a.look_accepted:
+        print('  look accepted by the user: "%s"' % a.look_accepted)
+    if problems and written:
+        if a.apply:
+            raise Refused('\n  '.join(['the look is not checked:'] + problems))
+        print('  --apply would be REFUSED:\n    ' + '\n    '.join(problems))
     rm = export / 'README.txt'
     write_readme = not rm.is_file() or rm.read_text(encoding='utf-8', errors='replace').startswith(README_MARK)
     if not write_readme:
@@ -267,7 +315,8 @@ def run(a):
         raise
     rec = {'date': datetime.datetime.now().isoformat(timespec='seconds'), 'game': a.game, 'folder': folder,
            'source': str(source.resolve()), 'draft': str(draft.resolve()), 'export': str(export),
-           'ids': {str(k): v for k, v in ids.items()}, 'files': sorted(files)}
+           'ids': {str(k): v for k, v in ids.items()}, 'files': sorted(files),
+           'look': look, 'look_accepted': a.look_accepted, 'no_footage': a.no_footage}
     log = Path(a.record)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('a', encoding='utf-8') as fh:
@@ -287,6 +336,9 @@ def main(argv=None):
     p.add_argument('--draft', help='the draft project (default: REACTOR DRAFT PROJECT beside the repository)')
     p.add_argument('--export', required=True, help='the effects backup folder')
     p.add_argument('--record', default=str(ROOT / 'out' / 'final' / 'finals.jsonl'))
+    p.add_argument('--look', action='append', metavar='FILE', help='look file of tools/ingame/lookcheck.py --out (repeatable)')
+    p.add_argument('--look-accepted', metavar='WORDS', help="the user's words taking a CUT or FAIL they have seen")
+    p.add_argument('--no-footage', metavar='WHY', help='why no footage check exists (no video of this skill)')
     p.add_argument('--apply', action='store_true')
     a = p.parse_args(argv)
     a.source = a.source or str(projects_dir() / 'ASSEMBLER TEST PROJECT')

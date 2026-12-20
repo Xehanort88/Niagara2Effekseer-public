@@ -67,13 +67,16 @@
 //                          not ending, default 3000. Not browser frames: on a
 //                          faster display those tick 2-3 times per game frame.
 //   --capture-seconds S    capture mode: the same limit in seconds, default 120
+//   --endless              the animation loops by design (an aura held while a state lasts): not ending
+//                          within --max-frames / --capture-seconds is no failure, ending is a warning;
+//                          every other check stands. Results carry endlessRequested.
 //   --timeout S            per job; default fits the limits above: at least
 //                          240, 260 for a default time-mode job
 //
 // Jobs file: [{ "tag": "...", "id": 317, "mode": "time", "map": {}, "sub": {},
 //              "override": {}, "prepare": "...", "backdrop": "...", "backdropClean": false,
 //              "preloadId": false, "overlay": false, "hdrFloat": false, "seed": 11, "warmup": 1, "troop": 1, "step": 1, "shots": 0,
-//              "maxFrames": 3000, "captureSeconds": 120, "timeout": 240 }]
+//              "maxFrames": 3000, "captureSeconds": 120, "timeout": 240, "endless": false }]
 // Output: <out>/results.jsonl (one line per job) and <out>/<tag>/ for captures.
 // A capture job first deletes the frame files (f###.rgba, lf###.f32, shot-f###.jpg, lightsum.npz) an
 // earlier run with the same tag left in <out>/<tag>/, so a shorter rerun cannot
@@ -89,7 +92,7 @@ const { verdict } = require('./verdict');
 
 const argv = process.argv.slice(2);
 const opts = { multi: { map: [], sub: [], override: [] } };
-const FLAGS = ['preload-id', 'headed', 'overlay', 'hdr-float', 'backdrop-clean'];
+const FLAGS = ['preload-id', 'headed', 'overlay', 'hdr-float', 'backdrop-clean', 'endless'];
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (!a.startsWith('--')) throw new Error('unexpected argument ' + a);
@@ -134,6 +137,7 @@ const cliShared = {
   prepare: opts.prepare,
   backdrop: opts.backdrop ? path.resolve(opts.backdrop) : undefined,
   backdropClean: !!opts['backdrop-clean'],
+  endless: !!opts.endless,
   preloadId: !!opts['preload-id'], overlay: !!opts.overlay, hdrFloat: !!opts['hdr-float'], map: pairs(opts.multi.map), sub: pairs(opts.multi.sub), override: pairs(opts.multi.override),
   maxFrames: opts['max-frames'] ? +opts['max-frames'] : undefined,
   captureSeconds: opts['capture-seconds'] ? +opts['capture-seconds'] : undefined,
@@ -261,7 +265,7 @@ async function runOne(j) {
   clearTimeout(timer); pending = null;
   await new Promise((r) => { chrome.once('exit', r); try { chrome.kill(); } catch (e) { r(); } setTimeout(r, 5000); });
   try { fs.rmSync(profile, { recursive: true, force: true }); } catch (e) {}
-  return { tag: j.tag, ...result, ...(opts.headed ? {headed: true} : {}), ...(j.backdrop ? { backdrop: j.backdrop } : {}), ...(j.backdropClean ? { backdropClean: true } : {}), servedEffectFiles: served.slice(), missingEffectFiles: [...new Set(missing)],
+  return { tag: j.tag, ...result, ...(opts.headed ? {headed: true} : {}), ...(j.backdrop ? { backdrop: j.backdrop } : {}), ...(j.backdropClean ? { backdropClean: true } : {}), ...(j.endless ? { endlessRequested: true } : {}), servedEffectFiles: served.slice(), missingEffectFiles: [...new Set(missing)],
     ...(j.override && Object.keys(j.override).length ? { servedOverrides: [...overridden], unusedOverrides: Object.keys(j.override).filter((k) => !overridden.has(k)) } : {}),
     ...(cleared ? { clearedStaleFrames: cleared } : {}) };
 }

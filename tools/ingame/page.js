@@ -251,6 +251,18 @@
     };
   }
 
+  // The square the engine draws each played effect in (Sprite_Animation.effekseerViewportSide: 2 x the screen's height,
+  // centred on the target), in game pixels: an effect ends in a straight edge at x +- half. tools/ingame/lookcheck.py
+  // reads it: an all-enemies effect's edge was looked for at a single target's column (529) while a group's lay at 566 (2026-12-18).
+  function drawSquares(renderer, ss, anim) {
+    if (!Sprite_Animation.effekseerViewportSide || !Sprite_Animation.prototype.effekseerScreenPosition) return [];
+    const half = Sprite_Animation.effekseerViewportSide(Graphics.height) / 2;
+    return (ss._animationSprites || []).filter((s) => s._animation === anim && s._targets && s._targets.length).map((s) => {
+      const p = s.effekseerScreenPosition(renderer);
+      return { x: +p.x.toFixed(2), y: +p.y.toFixed(2), half };
+    });
+  }
+
   async function capture(id, step, shots) {
     P.peakLive = 0;
     SceneManager.determineRepeatNumber = function () { return 1; };
@@ -266,7 +278,7 @@
     const c2 = comp.getContext('2d');
     const half = document.createElement('canvas'); half.width = W >> 1; half.height = H >> 1;
     const h2 = half.getContext('2d', { willReadFrequently: true });
-    let startGf = null, done = false, lastF = -1;
+    let startGf = null, done = false, lastF = -1, squares = null;
     const sends = [];
     // run.js --hdr-float: the HDR overlay's light buffer itself, exactly. reactor_hdr_overlay.js post() resolves its
     // multisampled light buffer into H.main (RGBA16F) with one blitFramebuffer per grade group; right after each such
@@ -326,6 +338,7 @@
       if (done) return;
       const sp = (ss._animationSprites || []).find((s) => s._animation === anim);
       if (startGf === null && sp && sp._started) startGf = Graphics.frameCount;
+      if (startGf !== null && squares === null) squares = drawSquares(renderer, ss, anim);
       if (startGf === null) return;
       // the light of an earlier game frame is complete once a later frame renders
       if (LF && LF.gf !== null && LF.gf !== Graphics.frameCount) { flushLF(); LF.gf = null; }
@@ -363,6 +376,7 @@
     await Promise.all(sends);
     return { frames: lastF, ended: done, size: [W >> 1, H >> 1], step, captureSeconds: CAPTURE_S,
       peakLiveInstances: P.peakLive, instanceCapacity: P.instanceCapacity, displayType: anim.displayType,
+      drawSquares: squares || [], screen: [Graphics.width, Graphics.height],
       ...(LF ? { hdrFloat: { frames: LF.frames, blits: LF.blits, nonFloatBlits: LF.nonFloat, size: LF.size,
         sizeChanged: !!LF.sizeChanged, layout: 'lf###.f32: RGB float32, 2x2 mean of the light buffer, rows top-down' } } : {}) };
   }
@@ -407,6 +421,10 @@
     // seed, so without it every capture of a build is the same one random draw; one capture per seed samples the
     // build's spread (README § Measuring an OT2 skill: a capture is one random draw).
     if (job.seed !== undefined && job.seed !== null) SEED = seedPlays(Graphics.effekseer, job.seed);
+    // A battle started from the title screen has no map: $dataMap is null. VisuStella's BattleCore asks the map for the
+    // battleback by region, so its battle threw on the first frame (REACTOR DRAFT PROJECT, 2026-12-08). The engine's own
+    // battle test sets this empty map up for the same reason.
+    if (!$dataMap) DataManager.makeEmptyMap();
     BattleManager.setup(job.troop || 1, true, false);
     const tGoto = performance.now();
     SceneManager.goto(Scene_Battle);
@@ -417,6 +435,9 @@
     await sleep(2500); $gameMessage.clear();
     BattleManager.update = function () {}; AudioManager.playSe = function () {};
     await sleep(500);
+    // An exception while the battle opens stops the game loop: the next wait for a game frame never ended, and the job
+    // timed out after 240 s with no reason given. Say what the engine said.
+    if (P.engineErrors.length) throw new Error('the game stopped while the battle opened, before the animation played: ' + P.engineErrors[0]);
     const warmupId = job.warmup === undefined ? 1 : job.warmup;
     let warmup = null;
     if (warmupId && $dataAnimations[warmupId] && $dataAnimations[warmupId].effectName && warmupId !== ID) {

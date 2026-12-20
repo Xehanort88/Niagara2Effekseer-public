@@ -24,7 +24,7 @@ of the repository.
 | `tools/hlslcheck/` | Checks that `.efkmat` file materials compile as DirectX HLSL, as the Effekseer editor builds them (Windows, with tests). |
 | `tools/assetinspect/` | Read-only inspection of source assets: binary FBX inventory, texture contact sheets, OBJ wireframes (with tests). |
 | `tools/rdcdigest/` | Digests RenderDoc captures once into a content-addressed store (draw state, cbuffers, textures, meshes, shaders, targets, each kept draw's contribution and post-VS output, dynamic textures it reads, GPU times) and queries it without replaying (README § Digesting RenderDoc captures, with tests). |
-| `tools/unity/` | Unity front end: Studio FX-reference index, UnityPy bundle dumper and Shuriken prefab summaries with a census, and `unity_rdc.py`, the capture side (digest, footage sheet, upright layer report), packed for Windows by `pack.py` (README § Studying a Unity (Shuriken) effect, with tests). |
+| `tools/unity/` | Unity front end: Studio FX-reference index, UnityPy bundle dumper and Shuriken prefab summaries with a census, and `unity_rdc.py`, the capture side (digest, footage sheet, upright layer report), packed for Windows by `pack.py` (README § Studying a Unity (Shuriken) effect, with tests); `unity_shader.py` reads a game's compiled shaders and `formula_check.py` checks our particle material against them (§ The games' own shaders). |
 | `tools/ingame/` | Plays animations in a real game project's battle scene on the real GPU: first-cast freeze, frame times, end, per-frame captures. |
 | `plugins/` | RPGReactor plugins (mods) for game projects, e.g. `ReactorEffectPreload.js`. |
 | `docs/TRAIL-CHECKLIST.md` | Checklist and diagnosis order for trail effects that look doubled, sharp or too short. |
@@ -112,7 +112,7 @@ Calling `dotnet ... Niagara2Efk.dll edit` by hand, pick the build by the file yo
 
 | Build | Output | Plays in |
 |---|---|---|
-| `src/Niagara2Efk/bin/Release/net9.0/Niagara2Efk.dll` | binary version **1710** | 1.70 and 1.8 runtimes |
+| `src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll` | binary version **1710** | 1.70 and 1.8 runtimes |
 | `src/Niagara2Efk1803/bin/Release/net9.0/Niagara2Efk.dll` | binary version **1810** | 1.8 runtimes only |
 
 Only the 1.8 build can open files saved by the 1.8 editor, and only it can set
@@ -121,12 +121,11 @@ Only the 1.8 build can open files saved by the 1.8 editor, and only it can set
 and its own saves (stamped 1.80.7) need an editor of at least 1.80.7.
 `ASSEMBLER TEST PROJECT`, `REACTOR DRAFT PROJECT` and the RPGReactor source
 repo's `runtime/libs`, `editor/libs` and `template/Demo` run the **1.80.7** web runtime
-since 2026-10-17 (1.80.3 from 2026-09-27/29). The 1.80.3 files are kept in
-`out/runtime-backup/effekseer-1.80.3/`. The user's preview editor is 1.80.7 too (since 2026-10-17). The binary format is the same (1810) from 1.80.3 to
+since 2026-10-17 (1.80.3 from 2026-09-27/29; no copy of the 1.80.3 files is kept). The user's preview editor is 1.80.7 too (since 2026-10-17). The binary format is the same (1810) from 1.80.3 to
 1.80.7.
 
 1.80.7 plays two things differently from 1.80.3 and 1.70e, both upstream fixes
-(`out/edits/runtime-1807-check/REPORT.md`; all 444 test-project effects load, draw and
+(all 444 test-project effects load, draw and
 end on the same frame under both):
 
 - **"Simple" turbulence force fields** (LightCurlNoise) are normalised (#1166): particles
@@ -194,8 +193,7 @@ pulling it through the floor. Put gravity in a force field instead:
 `LocationAbsValues/LocalForceField1/Type` = `Gravity` with
 `LocationAbsValues/LocalForceField1/Gravity/Gravity` = `[0, -g, 0]`. Measured with
 one dropped sprite: it settles on the plane with collision on, and falls off
-screen with it off. `out/edits/fireforge/rest.py` has a worked example
-(`FireOne2-pillar-ash18`): the pillar's ash lands on the floor.
+screen with it off.
 
 `src/Niagara2Efk.Mapper` (the Niagara converter's back half) still builds
 against 1.70e only.
@@ -209,7 +207,8 @@ dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll roundtrip out/a.ef
 ```
 
 A visible additive sprite burst. The `.efkefc` must be written next to a
-`Texture/` folder, because resource paths serialize relative to the effect file:
+`Texture/` folder, because resource paths serialize relative to the effect file
+(copy `Particle100.png` there from `tools/render-harness/Texture/`):
 
 ```bash
 dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll sprite out/effects_test/SpriteBurst.efkefc out/effects_test/Texture/Particle100.png
@@ -265,9 +264,9 @@ Corpora are given as `id=dir`; nothing under them is written:
 dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll catalogue out/catalogue.json "stock=../REACTOR DRAFT PROJECT/effects" "death-dancer=<Effekseer tool folder>/death dancer"
 ```
 
-`out/catalogue.json` covers **48 corpora** (rebuilt 2026-09-29): the stock
-effects, every effect pack under `<Effekseer tool folder>`, and
-`premium-44`, which is staged under `out/corpora/` (see below). The pack corpus id is
+`out/catalogue.json` covers **52 corpora** (rebuilt 2026-11-07): the stock
+effects and every effect pack under `<Effekseer tool folder>`, without
+`premium-44` (see below). The pack corpus id is
 the folder name lowercased with each run of non-alphanumeric characters
 collapsed to a hyphen, so part ids stay stable across runs. Build the argument
 list rather than typing it:
@@ -281,7 +280,6 @@ for d in "$PACKS"/*/; do
   id=$(echo "$n" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9][^a-z0-9]*/-/g' -e 's/^-//' -e 's/-$//')
   echo "$id=$PACKS/$n" >> corpora.txt
 done
-echo "premium-44=out/corpora/premium-44" >> corpora.txt
 mapfile -t ARGS < corpora.txt
 dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll catalogue out/catalogue.json "${ARGS[@]}"
 ```
@@ -291,20 +289,19 @@ same 16 files byte for byte as `death dancer`, which already has the established
 corpus id. `Premium #44` is an RPG Maker sample project, not a plain pack
 folder. 199 of its 205 effects are byte-identical to files in `MCG`, 7 of its
 effect sets are still zipped, and two of its copies were re-saved in 1.8
-format. Only the 33 effects not already in `MCG` are catalogued: the
+format. The 33 effects not already in `MCG` were catalogued as `premium-44` until
+2026-11-07, when the staged copy and its script were deleted with `out/corpora`: the
 `0043_MaleficGaze` and `0044_Claws` folders, plus zips `0031`–`0036` extracted
-with their `MZ & Effekseer/effects/` or `Effekseer/` prefix stripped. They are
-staged in `out/corpora/premium-44/` by
-`out/corpora/_scratch/stage_premium44.py`. Since `out/` is not committed,
-rerun that script on a fresh checkout before rebuilding.
+with their `MZ & Effekseer/effects/` or `Effekseer/` prefix stripped. To catalogue
+them again, put those into one folder and add `premium-44=<folder>` to `corpora.txt`
+(`catalogue` stops on a corpus folder that does not exist).
 
 The command exits 1 while any effect fails to load. As of 2026-09-29 exactly
 one fails: `evfx-spellblade-mz-demo/effects/heavencloud ultima blade light hilt
 needs work`. It was created in the 1.8 editor, it is not part of the Spellblade
 pack, and no 1.7 version exists. Five other pack files had been re-saved in 1.8
 format by the editor. On 2026-09-29 they were restored from verified originals
-(their sibling files match byte for byte). The 1.8 copies are kept in
-`out/corpora/_backup-1810/`. The five are:
+(their sibling files match byte for byte). The five are:
 
 - `fireforge/EVFXForge11_11_BlazeforgeStrike`, from `<effect pack folder>`
 - `Astrology_Effekseer.1.0.4/Starflare`, from `<effect pack folder>`
@@ -312,7 +309,6 @@ format by the editor. On 2026-09-29 they were restored from verified originals
   `ResourceData/samples`
 - Premium #44's `Pain_V2` and `MegatonPressure`, from `MCG`
 
-`out/corpora/_scratch/scan18.py` lists any pack effect stamped newer than 1710.
 `Sample/00_Basic/Simple_Sprite_Directional` (1800) ships that way from
 Effekseer, and 170e reads it.
 
@@ -328,7 +324,7 @@ alongside.
 Assemble a new effect from parts of existing ones, and verify it:
 
 ```bash
-dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll assemble out/specs/hardcases.json out/assembled/HardCases.efkefc
+dotnet src/Niagara2Efk/bin/x64/Release/net9.0/Niagara2Efk.dll assemble <spec>.json out/assembled/<Name>.efkefc
 ```
 
 A spec names parts by catalogue id (or file path) plus a node path, with optional
@@ -901,9 +897,7 @@ entries share one context as before and render byte-identical to the old page.
 `tools/parts/render.js` (the black contact-sheet page) still shares one context
 for seeded entries too, so render `.efkmat` A/B pairs with the gamecam page, or
 render the same file twice and check the pair matches (`MGC_W3_WindShield`'s
-sphere nodes differed between seeded plays there). Probe and numbers:
-`out/edits/backdrop-harness-tools-20261018/` (`order.json`, `scratch/cmp.py`). Worked example:
-`out/edits/wind-motion-fix-20261008/` (`scratch/pass2.py`, `analyze_motion.py`).
+sphere nodes differed between seeded plays there).
 
 ```bash
 node tools/parts/render.js --parts "<Effekseer tool folder>" --manifest out/parts/sources/packs/manifest.json --out out/parts/sources/packs
@@ -927,7 +921,7 @@ which suits an impact; a three-part test collapsed into a single flash at frame
 own filmstrips.
 
 **Trial, 2026-09-13.** Seven effects were built from parts of 17 source effects
-across six packs and the stock set, specs in `out/parts/specs/trial/`:
+across six packs and the stock set (the specs of both rounds are gone):
 
 | Effect | Built from | Parts |
 |---|---|---|
@@ -963,8 +957,7 @@ explosion satisfied. The problem was not colour or timing but drawing style
 mixing across sources, plus some poor part choices, such as zodiac-sign orbs
 standing in for planets and stock poison clouds beside Stormforge wind. The
 other six were rebuilt so that every part comes from one artist's series, chosen
-after rendering 46 candidate source effects as filmstrips. Specs are in
-`out/parts/specs/trial2/`; all six are installed alongside the first versions as
+after rendering 46 candidate source effects as filmstrips. All six are installed alongside the first versions as
 animations 158 to 163, named `Assembled (series): ...`, under
 `effects/Assembled/Series/`.
 
@@ -1203,7 +1196,7 @@ the parent, `set`/`tint` apply to the new copy, and later ops address it as
 `<node>/<old child count>`. A path value of `""` clears that resource slot.
 An op's `"shift": [{"curve": "ScalingValues/SingleFCurve/S", "from": 21, "by": 40}]`
 moves every key of that FCurve at or after frame `from` by `by` frames, handles
-included, and verifies the saved key frames (`out/edits/shineforge_sequence.py`).
+included, and verifies the saved key frames.
 An op's `"keys": [{"curve": "LocationValues/LocationFCurve/FCurve/Y", "points": [[0, 0], [12, 5]]}]`
 replaces every key of a float FCurve with straight lines through `points`
 (`[frame, value]`) and verifies frames and values. It also takes a colour channel
@@ -1237,11 +1230,10 @@ preview of a LENGTHENED effect stops or loops early unless this is raised. The
 RPGReactor editor's animation preview also plays to it, so a too-large value (the
 `720` many of our specs carry) shows empty frames after the effect: set it to the
 effect's real end (§ Installing an effect into a game project). Changing it
-leaves BIN_ byte-identical; `dump` does not print it (read it back from EDIT, e.g.
-with `out/edits/ts-geodesic-vat-20261018/scratch/strip_hidden.py`'s `decode`). A copy placed under the same controller follows the
+leaves BIN_ byte-identical; `dump` does not print it (read it back from the EDIT chunk,
+`EfkEfc.cs` format). A copy placed under the same controller follows the
 same particle, which is how to layer a glow, a core and filaments on one
-projectile. Worked example: `out/edits/radiant_trails.py`, which writes the
-`RadiantShower-trails-*` specs.
+projectile (a projectile's tail was built this way).
 
 ### Procedural models
 
@@ -1290,10 +1282,7 @@ For a Spline4 mesh the points are (radius, depth), the profile is a natural cubi
 through all four (vertex rows spaced by distance along the control polygon), spun round
 the axis; with the model's `UV/UVSize` = (Divisions X - 1, Divisions Y - 1) each
 facet quad gets one copy of the texture, so a cell texture drawing its borders and its
-bottom-left to top-right diagonal draws the mesh's own wireframe
-(`out/edits/procedural-models/wirecrystal`); vertex colour "Lower" is the depth-0 end (UV v = 1 - depth). Worked
-example of changing one in place: `out/edits/ReferenceBeam/reference_beam_study.py`,
-`ObliteratingArray-shaped`.
+bottom-left to top-right diagonal draws the mesh's own wireframe; vertex colour "Lower" is the depth-0 end (UV v = 1 - depth).
 
 **How a texture lands on a procedural model** (runtime
 `ProceduralModelGenerator.cpp`). On a Mesh, U runs around the swept arc
@@ -1310,10 +1299,9 @@ texture with a shape on it: crop its empty margins with `UV/UVSize` and
 width:height) or the shape stretches out of recognition, and show a single
 sprite once with a partial sweep (a curved card) rather than a full 0..360
 wrap. Detail finer than about a tenth of a strip's width does not survive the
-battle camera. Experiments and the packs' usage: `out/edits/procedural-models/shapes/SHAPES.md`.
+battle camera.
 
-**Further procedural findings** (Codex's lab, `out/edits/codex-procedural-lab/REPORT.md`,
-checked against its files): a spawn shape on a procedural model
+**Further procedural findings** (Codex's lab, checked against its files): a spawn shape on a procedural model
 (`GenerationLocationValues/Type` Model, `Model/ModelReference` ProceduralModel)
 puts particles at random points on the triangles (`Random`), on vertices
 (`Vertex`/`RandomVertex`) or at triangle centres (`Face`/`RandomFace`), with no
@@ -1388,9 +1376,7 @@ where a Spline4's vertex rows land. `Spec.build` runs `edit` and raises on
 anything but `VERIFY OK`.
 
 Lessons from building ten effects out of procedural models (crystal bursts
-356-359, tornado 355, chain binds 360-364; scripts in
-`out/edits/procedural-models/builds/` and `chainbind/`, notes in
-`shapes/SHAPES.md`):
+356-359, tornado 355, chain binds 360-364):
 
 - **Start from `blank`, never `sprite`.** The sprite burst carries gravity
   (`LocationValues/PVA/Acceleration/Y` -0.08), random velocity, a shrinking
@@ -1490,7 +1476,7 @@ slabs or a smooth beam. Worked out on that bolt (specs in `out/edits/`:
   Per-point jitter separates the core from the glow.
 - **A sharp core inside a smooth glow reads as lightning; one smooth ribbon reads as
   rope.** The first bolts that looked like lightning at the game camera (thunder pilot,
-  2026-09-28, `out/edits/thunderforge/rest.py`) used a thin zigzag core (width 0.25,
+  2026-09-28) used a thin zigzag core (width 0.25,
   16 points, SplineDivision 1) inside a wide soft glow (width 3, 8 points,
   SplineDivision 8), with Movement Controller turbulence Power 5, FieldScale 0.3,
   Octave 3 and a Drag field of Power 0.5. Six smoothed points on a single ribbon gave
@@ -1505,7 +1491,7 @@ slabs or a smooth beam. Worked out on that bolt (specs in `out/edits/`:
 ### Procedural lightning bolts
 
 A bolt built as a procedural Ribbon strand, carrying a bolt texture, replaced the
-Track bolts above (2026-10-06; scripts in `out/edits/procedural-models/bolt/` and
+Track bolts above (2026-10-06; scripts in
 `out/edits/lightning/sparkforge-procedural/thunderfall/`). The user's approved version
 carries their own tiling bolt texture; the same approach (fit a procedural model
 to a texture the user supplies) is the default for their future textures.
@@ -1710,10 +1696,8 @@ sheet before acting on a flag.
   width. Tilted by the lean, half of that cut stands under the ground beside the foot, which the editor's camera
   shows from above. `make_kit(soft=SOFT_FOOT)` fades the strand's last 4% into the foot with a clamped alpha ramp
   (`soft_foot`), and `haze=35` cuts the drawings' faint haze, which otherwise showed the strip's outline. Raising the
-  bolt instead (`HELD_LIFT`) only made the cut float. `out/edits/lightning/editor-view/view.html` plays an effect
-  under the game's runtime from an editor-like camera with a ground grid. Render it headless with Chrome
-  `--headless=new --enable-unsafe-swiftshader --virtual-time-budget=30000 --screenshot`; the browser pane's
-  screenshots time out on it.
+  bolt instead (`HELD_LIFT`) only made the cut float. To see such a cut, look from an
+  editor-like camera over a ground grid, not only from the battle camera (the page once used for this is gone).
 - **A strand's top half fades out; a beam from a source needs `fade_top=False`.** Every kit strand fades over its
   upper half (vertex alpha 0 on the top row), so a bolt from the sky melts into it. Turned on its side as a beam
   whose top sits on a lit source (Sparkforge Blast: held strikes at Z -(90 + rise), feet pinned off the left of the
@@ -1762,7 +1746,7 @@ sheet before acting on a flag.
   pack Aura plays without it (it was first blamed on its UV distortion, wrongly). Check a capture's corner
   brightness against frame 0; a capture black from frame 0 is the headless backdrop failing: rerun.
 - **Clean a lightning texture before using it** (the user's Lightningrep set,
-  2026-10-06; study in `out/edits/lightning/lightningrep-study/`). Additive drawing adds ALL
+  2026-10-06). Additive drawing adds ALL
   of a texture's light. Measure the share that comes from dim pixels (<=128): C1
   had no true black (median 16) and 92% of its light was a grey cloud that coated a
   sphere in grey glass. `haze_cut(src, dst, floor)` sets everything under the floor
@@ -1782,8 +1766,7 @@ sheet before acting on a flag.
 
 ### Procedural beams
 
-Beams built from procedural models (2026-10-06; study, scripts, captures and dumps
-in `out/edits/procedural-beams/`, see its `REPORT.md`). Six archetypes were tried at
+Beams built from procedural models (2026-10-06; the study folder is gone). Six archetypes were tried at
 the game camera; then a vertical holy column and a piercing beam were built from the
 best. Not installed yet.
 
@@ -1857,7 +1840,7 @@ best. Not installed yet.
   stays registered to the geometry, so animate by re-striking chains, not by UV scroll.
   This worked for the Coruscate crackle lines (drawn about 2x and offset from the beam
   axis to read); a branched drawing such as ThornStrand tears when straightened and
-  reads better wrapped round the beam tube. Study: `out/edits/procedural-beams/obliterating/texlab/STUDY.md`.
+  reads better wrapped round the beam tube.
 - **A horizontal beam is seen at an angle.** The eye is about 10.8 units from the
   target, so a beam reaching far to the side shows its open end and any coils
   face-on near its source.
@@ -1889,10 +1872,9 @@ from that effect, not rules.
 ### Many particles from one node: track textures (vertex animation)
 
 An option when an effect draws hundreds of particles as one node per particle (source tracks from a game
-simulation, e.g. Geodesic Shield's 968 dust nodes): put every particle's per-frame values in a small data texture
-and draw them all with **one model node** whose material places each quad in its vertex stage. Geodesic Shield
-animation 639 (`out/edits/ts-geodesic-vat-20261018`, REPORT.md; scripts `scratch/make_vat3.py`,
-`scratch/strip_hidden.py`) draws all its dust this way against 631 at the noise floor (whole effect 0.016-0.033 %
+simulation, e.g. one TS study effect's 968 dust nodes): put every particle's per-frame values in a small data texture
+and draw them all with **one model node** whose material places each quad in its vertex stage. one TS study effect
+animation 639 (2026-10-18; its scripts are gone, the steps below describe them) draws all its dust this way against 631 at the noise floor (whole effect 0.016-0.033 %
 mean difference; dust alone 0.011 / 0.038 % against noise 0.009 / 0.024 %), with the file 8.9 -> 0.8 MB, keyed
 curves 16,153 -> 147 and warm draw p95 1.8 -> 0.2 ms; the first uncovered cast was ~125 ms slower (new textures and
 shaders; 6-9 ms with the preload plugin). Reach for it when per-particle nodes press on the 1024 rendering-node cap
@@ -1920,17 +1902,17 @@ How it is built:
   frame's births into one multi-instance node did it too (cause in the runtime not found). Keep one colour-0,
   one-frame placeholder node per original instance (same birth frame and tree position, Fixed transforms, no
   curves) and turn the first one born into the model node. The node count stays; the per-frame data goes.
-- **Editor data**: `scratch/strip_hidden.py` decodes the EDIT chunk (EfkEfc.cs format), drops hidden nodes and the
-  placeholders' unused curve subtrees, and re-encodes it; re-save the result with `edit` and check that its BIN_ chunk
+- **Editor data**: decode the EDIT chunk (EfkEfc.cs format), drop hidden nodes and the
+  placeholders' unused curve subtrees, and re-encode it; re-save the result with `edit` and check that its BIN_ chunk
   is byte-identical to the unstripped build (it was: the game gets exactly what was measured). `edit` itself has no
   delete op.
 - The EDIT chunk numbers distinct value strings with **Int16** (`EfkEfc.cs`): above 32767 the file no longer loads in
   the editor or our tools (`KeyNotFoundException` in `edit`'s read-back). Round per-frame values you add (1e-4
-  fractions, 0.1 px) and count them with `out/edits/ts-geodesic-halo-20261018/scratch/edit_value_count.py`.
+  fractions, 0.1 px) and count the distinct strings in the EDIT chunk.
 - **Check the WebGL compile, not only hlslcheck**: GLSL ES refuses `float + int`, so a literal like `42` instead of
   `42.0` makes the game drop the material (nothing drawn, no error) while the editor's HLSL and `hlslcheck` accept
-  it. `out/edits/ts-geodesic-vat-20261018/scratch/gltest/index.html` plays an effect with the project's runtime and
-  logs every shader compile or link failure (serve `out/edits`, open it with `?f=<efkefc>&frame=<n>`).
+  it. An in-game capture catches it: `tools/ingame/run.js` fails a job whose shaders do not compile or link and
+  quotes the GL error in `shaderErrors` (§ In-game test tool).
 
 ## Checking curve timing
 
@@ -2004,7 +1986,7 @@ game never plays the effect and shows no error (`tools/ingame` reports "effect n
 loading"). The editor core has no cap, so `edit` VERIFY passes. Rendering nodes are the one you
 will hit: `Exporter.cs` writes every node whose subtree draws something (the node or a descendant
 is rendered, plays a sound or has GPU particles), so a node that draws nothing still counts when a
-child draws. A Geodesic Shield build with 150 dust tracks had 1047 and never loaded; the shipped
+child draws. A TS study effect build with 150 dust tracks had 1047 and never loaded; the shipped
 build keeps 1023.
 
 Each effect line gives `N rendering nodes (runtime cap 1024)`; a count over the cap adds a
@@ -2108,7 +2090,7 @@ behind it, so it shows only over a patterned backdrop:
 `verify.html?backdrop=checker&f=<effect>` counts pixels changed against the
 checker. The stock `sample/00_Basic/Simple_Distortion` ring now changes 535 px
 there, all of them still checker colours, where the old page drew 3,471 dark
-pixels (`out/edits/backdrop-harness-tools-20261018/distortion-old-vs-new.png`).
+pixels.
 A refraction file material that reads the background (the prototype in
 `out/edits/bd2-backdrop-read-20261018`) now draws on the gamecam page's grey: its `1 - B` probe disc changes 5,072 px, peak
 123 (= 1 - grey), and drew nothing before. Renders without a BackDistortion node or
@@ -2131,6 +2113,13 @@ battle and plays the animation on the troop.
 ```bash
 node tools/ingame/run.js --project "../ASSEMBLER TEST PROJECT" --out out/edits/<task>/ingame --ids 317,318 --repeat 3
 ```
+
+The battle is opened straight from the title screen. Since 2026-12-15 `page.js` first sets up the engine's empty map
+(`DataManager.makeEmptyMap`, as the engine's battle test does), so a project whose plugins read the map while a battle
+opens plays too: VisuStella's BattleCore looks up the battleback by map region, and REACTOR DRAFT PROJECT's battle
+stopped there on 2026-12-08, which the tool reported only as a timeout. An engine error while the battle opens now ends
+the job at once with the engine's message (`page error: the game stopped while the battle opened ...`). The draft
+project plays with `--project "../REACTOR DRAFT PROJECT"`, its captures at 640x400.
 
 Time mode (default) plays the animation twice. The first play reports
 `worstFrameDuringLoadMs`, the freeze a player sees on the first cast (texture
@@ -2155,8 +2144,7 @@ the plugin covering it; the effect's load moves behind the battle transition
 `--preload-id` job fails when the project does not run the plugin or the effect
 was still not loaded when the cold play started. Material shaders dominate the
 gap: OT2 HP Recovery r1015 (animation 477, four `.efkmat` = eight programs
-compiled at load) froze about 250 ms uncovered and 6 ms preloaded
-(`out/edits/firstcast-freeze-20261015/NOTES.md`). Quote both numbers, and say
+compiled at load) froze about 250 ms uncovered and 6 ms preloaded. Quote both numbers, and say
 which is which.
 
 **Which Effekseer path.** Since RPG Reactor runtime 20261027.3 (Reactor commit f41e5c9f, 2026-10-27) the game
@@ -2257,7 +2245,12 @@ loading, or the animation never starts or does not end. "Does not end" means
 still playing `--max-frames` game frames after its first frame (time mode, default
 3000) or `--capture-seconds` after capture began (default 120). Raise them for
 a genuinely long animation; a jobs file sets `maxFrames`/`captureSeconds` per
-job, and the default `--timeout` grows to fit. Loading has its own allowance:
+job, and the default `--timeout` grows to fit. An effect that loops by design (an aura held
+while a state lasts, build_niagara `--loop N`) takes `--endless` (job field
+`endless`): not ending is then no failure, ending within the limit is a warning,
+and every other check stands. `install.py --ingame --endless` passes it with
+`--max-frames 600`, and `round.py install` does so by itself for a manifest
+building with `--loop N`. Loading has its own allowance:
 not started 3000 game frames after the request is "never started". Both limits
 count game frames (`Graphics.frameCount`, 60 per second, the unit of the results
 line's `N frames` and `gameFrames`), not browser frames: on a 144-165 Hz display
@@ -2318,11 +2311,51 @@ Things the tool handles that cost time to find:
   looked unused at `--step 3` and clearly matters at `--step 1`. Use step 1
   before concluding that something has no effect.
 
-Measured with it on the meteor effects (`out/edits/meteor-texsize-20261003/REPORT.md`):
+Measured with it on the meteor effects:
 2048 rock maps froze the first cast 218-473 ms against 24-42 ms for the pack
 originals; 512 maps cut it to 79-133 ms with no visible change. The rest is
 models and shader compile, which `plugins/ReactorEffectPreload.js` moves out
 of the spell.
+
+### Look checks before a final
+
+`tools/ingame/lookcheck.py` holds the two checks `tools/install/final.py` asks for. BD2 skill F was called final in December
+2026 with a build-up 2-3.5 x too bright on screen: its light ratios read 95 %, but nobody had put it beside the game's
+video, and its cut-off test looked at a single target's column (529) for an all-enemies effect (566).
+
+```bash
+python tools/ingame/lookcheck.py edge <work> --project "../ASSEMBLER TEST PROJECT" --out <work>/look.json
+python tools/ingame/lookcheck.py footage <look config.json> --project "../ASSEMBLER TEST PROJECT" --out <work>/look.json --sheet sheet.jpg
+python tools/install/final.py --ids 2283 2284 --game BD2 --look <work>/look.json
+```
+
+`<work>` is a folder `preview.py capture --work` wrote with at least six `--seeds` (each effect needs its own captures,
+the twin too). `edge` needs captures made since 2026-12-19, which record the engine's drawing square; it fails a glow or a
+streak that ends at it. `footage` compares mean light, width and height on screen with the game's videos at moments you
+list; the config is described in the script's header. Read its lag line first: a wrong clock or a wrong `origin` reads as
+a wrong shape, and the origin should come from a capture of the same cast. It judges totals, so look at the sheet as well:
+it does not say where on the picture light is missing. With one video at a moment a small difference may be chance.
+
+**A round smaller than in the game: the sky (since 2026-12-20).** Skill F2 m9 plays at 0.68 of the game's size. Shrunk towards
+its ground point, the sky glow, which the game hangs above its screen, came to hang inside ours: the charge-up appeared in
+mid-air instead of coming down from the top. The footage check passed it, because its box is laid out at the round's own size
+and ended 83 rows below the top of our picture, and nothing looked above it. For `size` under 0.95 `footage` now also
+- compares those rows with the same rows of the video, screen to screen (light and width; `SKY OFF`);
+- names each layer whose source lies above the game's screen and inside ours (`SKY LAYER`, `tools/effectjob/skylayers.py`;
+  effectjob prints the same as a warning when `install.scale` is below the measure's, and the script runs alone too).
+
+The cure is to raise and size such a layer by about 1 / size, the game's share of the screen. Its light is then wider than
+the round's size in the box: declare it with `"screen_share": {"moments": [1.3, 2.1], "why": "..."}`, which lets a width or
+height pass only while it is no larger on screen than in the video. `"sky_ok": {"<layer>": "<why>"}` accepts a named layer.
+A sky that stays emptier than the game's because the round is smaller still reads FAIL, and `--look-accepted` is the way past
+it once the user has seen it: m10 (glow and rays raised) matches the sky from 0.8 to 2.7 s where m9 is 0.64-0.79 x, and both
+fall short from 2.8 to 3.4 s (0.5-0.7 x), where the game's dust fills the top of the screen and ours keeps the round's size.
+
+A look file names each effect by its sha256, so a rebuilt effect needs new checks. `final.py` refuses a round whose file
+lacks one; `--look-accepted "<words>"` takes a CUT or FAIL the user has seen and wants, `--no-footage "<why>"` a skill
+without a video. Checked on known rounds (2026-12-19): Skill F2 at scale 148 and skill F at 182 read CUT, at 100 and 150 OK;
+Skill F2 m6 fails as 1.4-1.6 x too bright in the build-up, and m7 as 0.58-0.66 x from 1.1 to 1.5 s, which no earlier check had
+shown (one vignette factor per layer, where the game's runs from 0.42 at the top of its shafts to 0.92 at the ground).
 
 ## Installing an effect into a game project
 
@@ -2346,6 +2379,25 @@ changed it meanwhile, and with `--ingame` plays it twice in a real battle with
 `js/plugins/ReactorEffectPreload.js`, once more with `--preload-id`, printing both freezes. `--tool` picks the
 `Niagara2Efk.dll`. Its test: `python tools/install/test_install.py --work out/tests/install`.
 
+**Sprites that ignore the animation scale (since 2026-12-19).** `widths.py` and `camoffset.py` draw some sprites at a size
+that already holds `install.scale`, so an install at another scale moves every layer but those. BD2 skill F, built for 182
+and installed at 150, drew its rising dots and impact sparks 1.21x too large, Skill F2 (148 at 100) 1.48x
+(`out/edits/bd2-skillf-spark-20261219`). `install.py` now reads the scale those sprites were sized for
+(`tools/install/bakedscale.py`: the copy's size against its undrawn original's and the fixed scales above it, a size in
+Custom Data 2 and a factor in the material included), in the effect, its twin and its companion, and refuses (exit 2) when it
+is more than 3 % off the scale the animation plays at. Install at the scale they were sized for, rebuild with the new
+`install.scale`, or rescale the copies; `--baked-scale-ok "<reason>"` installs a size that is meant. A sprite made NotBind
+where it stood, or under an animated scale, has nothing to compare with: it prints `CANNOT TELL` and is not refused. A
+companion (`--no-animation`) is checked when the HDR effect that names it is installed.
+
+```bash
+python tools/install/bakedscale.py check --project "../ASSEMBLER TEST PROJECT" [--ids 2281,2282]
+python tools/install/bakedscale.py rescale <effect>.efkefc --scale 150 --name <stem> --out <spec>.edit.json
+```
+
+`rescale` writes an `edit` spec for one file (do the twin and companion too). It moves sizes only, not a mip bias or pixel
+spacing fitted at the old size. Tests: `python tools/install/test_bakedscale.py --work out/tests/install-bakedscale`.
+
 **Resources against the folder they go into (since 2026-12-06).** The resource copier never overwrites a different
 file of the same name: it saves this build's as `<stem>_<6 hex><ext>`. Before anything reaches the project, the
 install compares every resource the staged build wrote with the destination folder (step 2c):
@@ -2362,7 +2414,7 @@ Which effects read a file is found from the UTF-16 resource paths saved in the f
 files rebuilt in a new task folder take the same path: each embeds its build's texture folder (and a header id and
 chunk sizes that follow from it), so a same-code material differs in bytes from the copy an earlier install put in a
 shared folder. To keep one shared copy instead, point the spec's material paths at the earlier build's byte-identical
-files after checking the code matches (`out/edits/hdr-companion-20261031/scratch/install_spec_reuse.py`).
+files after checking the code matches.
 
 **A failed install leaves the project as it was (since 2026-12-06).** Building into the project, writing the HDR
 sidecar and the animation entry are one step. The files the staged build says the install writes are backed up in
@@ -2421,10 +2473,10 @@ for a stretch at its end (or begin with frames where nothing is drawn), and its 
 round number: RPGReactor waits for the effect to finish before the battle moves on, and the RPGReactor editor's
 preview plays to `endFrame`. What keeps an effect alive after its last visible frame is usually undrawn holder nodes
 with a fixed life (system roots, Turn, car/aim/tilt chains: give them `CommonValues/RemoveWhenAllChildrenAreRemoved`)
-or a long-lived node whose last cells are empty (cut its life). Geodesic Shield's round 3 cut 512 frames to 305 this
-way (`out/edits/ts-geodesic-sourcedust-20261017`, REPORT.md § Round 3). Find the last drawn frame in a step-1 capture
+or a long-lived node whose last cells are empty (cut its life). one TS study effect's round 3 cut 512 frames to 305 this
+way (`out/edits/ts-sourcedust-20261017`, REPORT.md § Round 3). Find the last drawn frame in a step-1 capture
 (the last frame that still differs from the frame after the effect, battle view only), then set the spec's `endFrame` to
-the frame count the `--ingame` runs print for the animation (`305 frames, ended` for Geodesic Shield 639; RPGReactor
+the frame count the `--ingame` runs print for the animation (`305 frames, ended` for one TS study effect 639; RPGReactor
 counts a few frames past the last drawn pixel, f288 there) and reinstall with `--replace --id N`.
 
 Before building, it checks that every file the spec names is on disk (its `source` effect, `add.file` sources, and
@@ -2440,7 +2492,7 @@ animation N is pointed at it and keeps its name, sounds, flashes and timings; re
 plays that effect. The old file stays where it was until you delete it (check first that no animation names it). A
 spec that no longer rebuilds the installed file byte for byte (an older tool build) is better moved by copying the
 `.efkefc` and the resources it names, unchanged. The 25 lightning effects moved into `Edited/Lightning` this way
-(2026-10-07, `out/edits/lightning/move-to-lightning/move.py`): 24 with `--id`, Hit Thunder 306 by copying.
+(2026-10-07): 24 with `--id`, one by copying.
 
 **Build a patched copy of an installed effect from a copy outside the project.** A spec whose `source` is the installed
 `.efkefc` itself, installed into that same folder, fails step 4 with `installed file differs from the staged build`. The
@@ -2682,7 +2734,7 @@ therefore followed by `pow(tmOut, 2.2)` before the backdrop is solved (`--ot2por
 `ot2_display.DISPLAY_GAMMA` 2.2; `1` gives the stored image, as every sidecar written before that date: they play
 brighter and hazier than the game). The graded twins and the ordinary OT2 builds still compute the stored image in
 their materials. The build prints an `HDR SIDECAR:` line with the setting used. On identical light the overlay gives 1.04-1.17x the game's bloom
-energy (`out/edits/ot2-game-bloom-20261025/NOTES.md`).
+energy.
 
 **The game's vignette** (since 2026-11-16). OT2's tonemap pass multiplies all light by UE's vignette after bloom:
 `lin = EA x (1 / preExposure) x (scene + bloom x scale) x vignette`, vignette `1 / (1 + |1.44 x 1.2329 x (x, 0.5625 y)|^2)^2`
@@ -2701,6 +2753,17 @@ light-weighted per capture. The overlay has no vignette, so a build whose light 
 effect's light and its bloom, as the game blooms before its vignette; the backdrop is not scaled. `ot2measure.py game`
 measures V (below). Light ratios against the captures (`ot2measure.py ours`) stay before the vignette, so their target
 is still 1.0. The graded twin has no vignette yet.
+The sidecar has one vignette for the whole effect, while the game darkens each layer at its own place on the screen: skill
+K's chant stands at 0.95 and its stars at 0.29 under a 0.697 sidecar. `--ot2port-layer-vignette EMITTER=V`
+(2026-12-16, repeatable, `EMITTER#i` as in `--layer-light`) gives a layer its own: V over the sidecar's vignette goes into
+its `--layer-light` factor, and the builder prints it. The graded twin has no vignette, so there the factor is V itself:
+give every layer of a twin one, or none. `ot2measure.py game` lists the layers more than 0.05 off the sidecar's. Compare
+such a build with `ot2measure.py ours --layer-vignette GROUP=F` (F the printed factor), or the layer reads F instead of
+1.0.
+`--ot2port-clock-phase LAYER@SECONDS` (2026-12-16) scrolls a layer's pattern by one fixed phase that every particle and
+every cast shares; `LAYER` or `LAYER=PERIOD` draws a random phase per particle. A phase drawn once per cast, as the
+game has it, is not possible: an Effekseer instance draws its randoms alone, and the only value a whole play can share
+is its dynamic input, which RPG Reactor does not set.
 `--ot2port-hdr-gain K` (> 0, default 1, 2026-11-23) multiplies that light by K more, `(hdr * V * K + bk)`, noted in the
 sidecar's `note`. It carries an exposure fitted by eye, not a measure: skill J's night x8, fitted to the user's night
 footage on 1387 with no vignette (ot2-toolfix-20261112), is `--ot2port-hdr-gain 14.625` beside the measured vignette 0.547.
@@ -2726,7 +2789,7 @@ layer writes its light without the per-layer tonemap (additive c x a at opacity 
 backdrop-aware `_neg`/`_hi` twins are left out, the mixed-sign additive Add/Sub split stays) and the build writes
 `<name>.hdr.json` beside its spec (`bd2.hdr_sidecar`): the grade is the same BD2 tonemap fit as the graded twin, over
 the twin's backdrop V (tmOut = (T(V + hdr) - T(V)) / (1 - T(V)), so the overlay's screen blend over a scene shown at
-T(V) gives T(V + hdr)); the bloom is read from capture BD2_frame115188's post passes (`bd2.BLOOM`: threshold -0.4,
+T(V) gives T(V + hdr)); the bloom is read from a capture's post passes (`bd2.BLOOM`: threshold -0.4,
 tints = UE's defaults / 6, the six combining blur passes' weights, the tonemapper's bloom factor 1; kernel sizes from BD2's own blur passes,
 the three wide ones 0.77x TS's). `--bd2-hdr-fallback` names the twin (default the name without `-hdr`), `--bd2-hdr-radius` sets radiusScale
 (BD2's battle camera, 17.1 deg at 23.6 m for one spell: 712 cm of view against RPG Reactor's 399 cm, 1.784) and
@@ -2739,9 +2802,65 @@ Lit (deferred) BD2 layers draw only their own emissive in HDR builds, linear and
 light and cannot draw an opaque body: one effect's rocks keep their molten veins, their dark rock is the graded twin's).
 The work folder needs `bd2-tonemap.json`.
 
+**Two screen steps stand between the game's light and what the player sees (2026-12-19).** Give them to the HDR build and
+to its graded twin alike (`bd2measure.py game` suggests both; preflight refuses an HDR BD2 manifest without them, and the
+builder warns):
+- `--bd2-vignette V`: the tonemap pass multiplies the light, bloom included, by UE's vignette, 0.2-0.6 where effects play; a
+  battle in RPG Reactor has none. The sidecar's grade takes `hdr * V` (after the overlay's bloom, never on the backdrop); the
+  twin's materials take it before their tonemap. `--bd2-layer-vignette NAME=V` (or `NAME#i=V`) gives a layer its own where it
+  stands elsewhere on the game's screen: V in the twin, V over `--bd2-vignette` in the HDR layer's material.
+- `--bd2-display-gamma 2.2`: the screen shows a capture's stored picture ^2.2 (one capture against the video of the same
+  frozen frame: 64 > 12, 128 > 54, 192 > 134, 224 > 189), as OT2's does. The power follows the tonemap in the grade and in
+  every twin material, and the backdrop's V is solved again so that it still shows at 0.12 (0.0352 -> 0.1507).
+
+**The vignette by place: `--bd2-vignette-map X,Y[,K]` (2026-12-19).** One factor per layer is wrong along a tall layer: up
+Skill F2's shafts the game's vignette runs from 0.42 to 0.92, and one factor drew their lower half at half the game's light.
+With the map each layer's material takes the game's own curve at every drawn point (`bd2.MapLight`): its offset from the
+effect's origin through RPG Reactor's lens, put on the game's screen. X,Y is the origin in pixels of the game's 1280 x 720
+screen (`bd2measure.py game` suggests it; the ground under the component, which `--root-y` lifts). K is the game's pixels
+per pixel of ours: 1 at the measured install scale, 1/s for an animation played at s times it.
+- Give it to both builds, beside `--bd2-vignette` (still the sidecar's, after the bloom; the HDR layers take the curve over
+  it). A layer with its own `--bd2-layer-vignette` keeps that one: tiny sparkles fitted on screen.
+- Preflight refuses a build without the map, with an origin more than 15 px off, or with a K that does not answer the
+  install scale, when its measure suggests one (`measure_overrides.--bd2-vignette-map` to keep it; measures from before
+  2026-12-19 suggest none, so rerun `game` for a new round).
+- Compare light with `bd2measure.py ours --vignette-map V` (V the build's `--bd2-vignette`): each group of the game's light
+  takes its own vignette at that capture.
+- Limits: the curve is the intensity 1.25's (`game` says when a capture holds another), and the origin stands still. Where
+  the camera moves during the skill `game` prints `THE ORIGIN MOVES`; take the origin of the moment with most light. It
+  knows the battle's screen animations, not an effect anchored in a 3D scene.
+- Checked in battle: Skill F2 built with and without it, the origin at a capture's place, HDR light buffer: map / plain
+  is `ot2measure.vignette` at every lit pixel within 0.2 % (out/edits/bd2-shadeheight-20261219).
+
+**Layers that end at the ground: `--bd2-floor-fade NAME` (2026-12-19).** The game ends a beam or a bolt where the ground
+stands in front of it; Effekseer draws over a flat backdrop, so ours ran on below the floor (skill E's red rays gave 2.01x the
+game's red light, 1.01x once ended there). Name each beam, bolt and streak that reaches the ground (`NAME#i` for one of several
+with that name); portals, glyphs and glows stay whole (the user's rule). The notes name every layer whose shader fades at the
+scene's depth (`scene-depth fade modifier not converted`); nothing is ended unless it is named.
+- The ground is the plane through the build's origin, tilted by `--view-pitch`. `--root-y` lifts the component above it, so a
+  negative one is refused. Install it with Align Bottom (`install.align_bottom` true; effectjob warns without it): on the
+  default anchor the origin, and so the cut, is at the target's middle.
+- A point h above the ground is h / sin(pitch) in front of it along the view, the depth the shader divides by FadeDistance:
+  the fade is clamp(h / (FadeDistance x units per cm x animation scale x sin(pitch)), 0, 1), FadeDistance each layer's own
+  material value. Where it is 0 (1e-5 in the buffer), or the shader has no such fade, the game's depth test is drawn as a
+  10 cm step.
+- The fade goes where the shader has it, inside its clamp, not outside the finished opacity: in 95 of the 249 layers of the
+  installed rounds' sources the opacity can pass 1 before that clamp, and such a layer is full before the fade is. It
+  comes before the tonemap and reaches every twin material. A distortion layer's refraction is not ended.
+- `--bd2-install-scale N`, the animation scale in percent, is needed: heights are in the installed size. effectjob passes
+  `install.scale`. Installed at another scale the cut stays in place and only the fade's length is off.
+- Put the depth squash on with `tools/effectjob/perspective.py`, which takes the `gndH` line through it. effectjob refuses
+  `install.depth_scale` beside this option: that squash leaves the materials as they are.
+- A named layer the option cannot reach (a lit body, a layer not built) is a WARNING, which `check_build.py` fails.
+
+Left out, the steps are off and a build is what it was. Every BD2 HDR round before that day lacks them: light ratios stay before
+both, so Skill F2's build-up read 95 % of the game's light and showed three times too bright. Compare a BD2 round with its
+footage on screen, at equal height above the ground, before calling it right. Tiny sparkles need a look of their own: the
+game's pinpoints clip at its 3328 pixels, so equal total light in larger dots shows too bright (out/edits/bd2-skillf-light-20261219).
+
 TS effects build HDR pairs through the TS kit with `--tsport-hdr 1` (effectjob `"hdr": true` with `"hdr_radius"` for `"builder": "cascade-ts"`). TS's bloom comes from the captures,
 not from a fit: the same UE 4.27 setup and six blur pairs as OT2, threshold -0.6, tonemap bloom scale 6. On identical
-light, the overlay mirror gives 1.03-1.16x the game's bloom energy (`out/edits/ts-hdr-bloom-20261026/NOTES.md`).
+light, the overlay mirror gives 1.03-1.16x the game's bloom energy.
 
 OT0 effects build HDR pairs with `tools/niagara/build_niagara.py --niagara-hdr` (build the graded twin
 from the same arguments without it). Ported layers write the game's light x `--niagara-hdr-light K` (default 1) with no
@@ -2759,7 +2878,7 @@ and OT0's bloom, `--niagara-hdr-radius R` as radiusScale and the fallback (the n
 threshold 0, eye adaptation 1, OT2's six sizes, UE's default tints x 0.5, no tonemap bloom scale. On identical light the
 overlay mirror gives 1.02-1.05x the game's bloom energy; lens flares (0.7-1.8 %) are left out. Pilot pair in ASSEMBLER
 TEST PROJECT: 969 twin / 970 HDR (light x0.42 measured against the captures, radiusScale 1.79 measured) / 971 (light x1,
-comparison) (`out/edits/ot0-hdr-blueflame-20261026/NOTES.md`). effectjob has no `"hdr"` for the Niagara builder yet.
+comparison). effectjob has no `"hdr"` for the Niagara builder yet.
 
 **OT0 sets bloom per scene**, so the blue flame's setting is only the default. Decode the bloom of the battle the effect
 plays in from that battle's captures and pass it with `--niagara-hdr-bloom`:
@@ -2783,6 +2902,20 @@ effect, light-weighted over its own draws (an effect reaches the screen at 0.68-
 battle: (1, 0.957, 0.85) in one battle map, (1, 0.968, 0.786) in another, neutral elsewhere
 (`out/edits/ot0-step1-20261206/REPORT.md` §4-5). Both need `--niagara-hdr`; UE56-game takes its vignette and ColorScale0
 from `--ue56-display` instead. First round on them: `out/edits/ot0-hdrvig-20261208` (four sidecars).
+
+**OT0 grades per scene too: give the sidecar the battle's own grade.** The tonemap reads a 32^3 grading LUT that holds
+the level's colour correction; the neutral UE 5.4 transform the sidecar uses without it is RMS 0.113 of display off
+one battle's LUT, with less contrast and warm light paler (light (1, 0.25, 0.01) x 2 shows blue 0.105 where
+the game shows 0). Fit it from that battle's captures and pass it with `--niagara-hdr-grade`:
+
+```bash
+python tools/niagara/ot0_lut.py --store "<capture folder>/rdcdigest" --out out/edits/<task>/grade.json
+```
+
+It decodes the LUT the tonemap draw reads (digest only), fits UE's film curve and a global colour correction to it
+(that battle: RMS 0.005; slope 0.87, toe 0.55, shoulder 0.28, white clip 1.06, saturation 1.10, contrast 1.18, gain 0.73),
+refuses a fit worse than RMS 0.01 (exit 3, `LUT FIT POOR`) and captures whose LUTs differ, and `tm_code` writes it into
+the sidecar grade (`HDR SUMMARY` names the file). The twin keeps its ordinary grade (`out/edits/hdrgrade-20261212`).
 
 Coverage is implemented as an optional composite `display(hdr) + scene * (1 - alpha)`, but **screen blending is the
 default**. In the shipped RPGReactor runtime, an additive fixture used
@@ -3395,7 +3528,7 @@ are custom, so the look needs the capture). `tools/unity/unity_rdc.py` runs the 
 folder (one that holds `.rdc` files):
 
 ```bash
-python tools/unity/unity_rdc.py "C:/Program Files (x86)/Steam/steamapps/common/Unity Game A/Renderdoc/breatheffect"
+python tools/unity/unity_rdc.py "C:/Program Files (x86)/Steam/steamapps/common/Unity Game A/Renderdoc/unityfx"
 python tools/unity/unity_rdc.py "C:/Program Files (x86)/Steam/steamapps/common/Unity Game B/Renderdpc"
 python tools/unity/unity_rdc.py "<folder>" --skip-digest --overwrite --work <same work folder>   # redo the analysis only
 python tools/unity/test_unity_rdc.py --work out/tests/unity-rdc
@@ -3475,8 +3608,7 @@ a task report; `tools/unity/build_effekseer.py` carries them since
   smoke and the effect's own earlier layers, which RPGReactor does not have. The backdrop is the target before the
   first kept draw plus every earlier draw's digest contribution. Fitted over the bare scene, a smoke disc came out
   yellow-green from the fog under it.
-- **HDR: the light an Studio particle writes is its gamma value** (2026-10-31, a task
-  report). The particle pixel shaders multiply the texture in gamma space by the vertex colour and
+- **HDR: the light an Studio particle writes is its gamma value** (2026-10-31). The particle pixel shaders multiply the texture in gamma space by the vertex colour and
   the material's HDR scale, decode to linear only for the cloud shadow, then encode back to gamma before fog,
   multiply by alpha and clamp with cb[15].x (RT 58125a21: decode l.58-65, encode l.82-88, write l.192-194; the same
   in all 14 of one effect's shaders and WotR's dc506748 / 7aa9389f / 44744f9c). The float scene target therefore holds
@@ -3495,6 +3627,33 @@ the six `tools/rdcdigest` modules (in `rdc_tools/`), `README-unity.txt`, and the
 Unzipped anywhere, `run_rdc.bat "<folder>"` analyses a capture folder, or every subfolder holding `.rdc` files
 when given a folder of them (Unity game A's `Renderdoc`), and writes to `<capture folder's parent>/_analysis/`.
 Repack after a change to `tools/unity` or `tools/rdcdigest` rather than editing the bundled copies.
+
+### The games' own shaders: `unity_shader.py` and `formula_check.py`
+
+Since 2026-12-15. A Unity game ships its compiled shaders in a bundle (both Studio games: `Bundles/shaders`), so what
+a material draws can be read without a capture.
+
+```bash
+python tools/unity/unity_shader.py "<game>/Bundles/shaders" --list
+python tools/unity/unity_shader.py "<game>/Bundles/shaders" --shader Studio/Particles --pass "FORWARD LIT" \
+    --material <work>/summary/<prefab>/summary.json <material> --out <new folder>
+python tools/unity/formula_check.py "<game>/Bundles/shaders" <work>/summary/*/summary.json --sweep [--json <file>]
+python tools/unity/test_unity_shader.py --work out/tests/unity-shader
+```
+
+- **`unity_shader.py`** lists a bundle's shaders, a shader's passes and keyword sets, and writes the program Unity
+  would pick for a material as a disassembly with the property's name after every constant and texture read. It knows
+  two formats (Unity 2020.3, WotR; 6000.0, Unity game B) and stops with the number on another. It read all 7928 WotR
+  and 4092 RT `Studio/Particles` programs.
+- **`formula_check.py`** runs the game's vertex and pixel program and our compiled `material_code()` through one
+  interpreter, on the same pixels, material values and invented textures, and compares what the blend adds and keeps.
+  Run it after any change to `material_code` or `material_uniforms`; exit 1 names the materials that differ. `--sweep`
+  adds one material with random values per keyword set the port claims (229 in RT, 534 in WotR), for the branches no
+  dumped material takes.
+- Result on 2026-12-15 (`out/edits/unity-shaderread-20261215/REPORT.md`): all 163 dumped materials and 763 invented ones agree within
+  0.01; before the fixes 53 of the 163 did not. 38 distortion and 6 lit materials are outside the port.
+- It says nothing about motion, sizes, draw order, soft particles, fog, or how our textures are sampled: it compares
+  one pixel's formula.
 
 ### Building a Unity effect: `build_effekseer.py`
 
@@ -3531,7 +3690,7 @@ gives the sidecar's grade and bloom, measured per game: `{"grade": "<GLSL declar
 the twin first, then the HDR effect with `tools/install/install.py --hdr-fallback <the twin's installed name>`.
 
 **The camera rule (since 2026-12-06).** WotR and Unity game B look down on the battle (WotR about 43 deg, from a DLT
-fit of capture 44472's post-VS positions, `out/edits/wotr-unityfx-r2-20261025/scratch/camfit.py`); RPGReactor
+fit of capture 44472's post-VS positions); RPGReactor
 looks level along the effect's Z axis. Unity's prefabs are set up against the game's view. The scene must give
 `"game_camera": {"pitch": <deg down>, "measured": "<where from>"}` or the builder stops. Systems that Unity turns to
 any camera (View / Facing renderers, unturned or round spawn shapes) look the same from ours and need nothing. Every
@@ -3554,9 +3713,34 @@ cos 43 = 0.73 from ours.
 
 - **One shared file material for every Studio particle material.** `StudioParticle.efkmat` (16 uniforms, Effekseer's
   maximum, and 5 texture slots) is driven by per-node uniforms, so the effect compiles one shader program pair per
-  renderer kind instead of two per keyword set (the first cast compiles each pair in ~16-27 ms). The formula is the
-  one decoded from the captures: UV, noise 0/1, texture 1, ramp, HDR and alpha scales, opacity falloff, radial alpha,
-  cutoff, the gamma value written, the HDR clamp. A new value goes into a `w` the uniform table marks unused.
+  renderer kind instead of two per keyword set (the first cast compiles each pair in ~16-27 ms). All 16 are full:
+  `idPrm.w` and `timePrm.w` hold switches as sums of bits.
+  - **The formula is checked against the games' compiled programs** (since 2026-12-15, § The games' own shaders).
+    Before, it was the one decoded from a few captures, and 53 of the 163 dumped materials it can draw came out
+    wrong. What decides each step, in both games:
+    - the cutoff (`_Cutoff`) and vertex-alpha subtraction (`_SubstractVertexAlpha` > 0) are floats with no keyword.
+      The materials' `CUTOUT_ON` and `SUBSTRACT_VERTEX_ALPHA` are leftovers no program has, like
+      `NOISE0_UV_CORRECTION` (only `NOISE_UV_CORRECTION` counts);
+    - radial alpha, the opacity falloff and its inversion are the keywords `RADIAL_ALPHA`, `OPACITY_FALLOFF` and
+      `INVERT_OPACITY_FALLOFF`, not the `...Enabled` floats. Inverting alone, without `OPACITY_FALLOFF`, draws none;
+    - radial alpha is (1 - min(r ^ `_RadialAlphaGradientPower`, 1)) x `_RadialAlphaGradientStart`, multiplied, or with
+      `_RadialAlphaSubstract` subtracted;
+    - the tint is `_BaseColor` with its alpha, never `_Color`;
+    - `COLOR_ALPHA_RAMP` without a texture reads Unity's white;
+    - `_SrcBlend` 5 without `_ALPHAPREMULTIPLY_ON` clamps the light before it is multiplied by alpha; `_DstBlend` 1 is
+      additive: the `Blend` node covers nothing and the `X` twin adds all of it.
+    - `ApplyActiveColorSpace` on the renderer (21 of 374 dumped RT systems) hands the shader a linear particle colour.
+      From Unity's documentation of the setting, not from a capture.
+    - Not converted, and noted: lighting, distortion, the emission map, `WORLD_UV_XZ`.
+  - **Main texture from `_BaseMap`** (since 2026-12-12). Both games' compiled `Studio/Particles` read `_BaseMap` and
+    `_BaseMap_ST`, never `_MainTex_ST`: a capture draws its beam glow at `_BaseMap`'s (0.1, 0.8) where
+    `_MainTex` says (1, 1).
+    - The modding template's `Particles.shader` source, which still uses `_MainTex`, is older than the shipped shader.
+    - Materials keep `_MainTex` as a leftover. Its texture is always the same, but its tiling or offset differs in
+      249 of 630 dumped materials, nearly all of them RT's. In two WotR study effects, no drawn
+      material differs.
+    - The builder reads `_BaseMap` when the material has it and notes a difference
+      (`out/edits/unity-basemap-20261212/`).
   - **Per-particle randoms** (since 2026-12-07). The shader moves noise N's UV by id x `_NoiseNIDSpeedScale` (one
     scalar on u and v): id is the particle's U, or with `_RandomizeNoiseOffset` its custom data 1 x. It adds custom
     data 1 y to the ramp U with `_RandomizeRampOffset`. `Studio.Visual.Particles.ParticlesMaterialController`
@@ -3583,13 +3767,16 @@ cos 43 = 0.73 from ours.
       stream, which is not read (drawn as 0). A LineRenderer supplies no TEXCOORD1 (0). Each case is noted.
     - The controller also swaps a `COLOR_ALPHA_RAMP` material's ramp for its own `TexColorAlphaRamp`, or a texture
       baked from its gradient: noted, not converted.
-    - A texture-sheet particle's noise reads UV2, the whole quad, when `_TexSheetEnabled`. The builder still samples it
-      from the cell's UV (not converted).
+    - On a texture sheet with `_TexSheetEnabled`, the circle's centre (noise correction, radial alpha) reads the whole
+      quad's UV, and so does each of noise 0, noise 1 and texture 1 whose `_ApplyTexSheetUv...` is 0. Converted since
+      2026-12-15 for sprites (`quad_uv`), where the renderer sends UV2 (custom vertex streams with 5, or a
+      ParticlesMaterialController, which sets them) and the sheet module's `uvChannelMask` leaves UV2 alone. Otherwise
+      the cell's UV is drawn, with a note. A mesh keeps the cell's: Effekseer animates both its UVs.
   - **Opacity falloff** (`OPACITY_FALLOFF`) is read from the game's shaders (WotR vertex shader fb8359bd, pixel shader
     b897871f; skill N's FrontWave, capture 44472 eid 10480). The falloff is pow(min(|N.V|, 1),
     _OpacityFalloff). With `_SubstractFalloff` the pixel shader subtracts (1 - falloff) before the alpha scale;
-    otherwise it multiplies by the falloff after it. The inverted falloff is drawn as 1 - falloff; no capture of it
-    has been read.
+    otherwise it multiplies by the falloff after it. The inverted falloff is pow(1 - |N.V|, _OpacityFalloff) (until
+    2026-12-15 drawn as 1 - falloff).
 - **Premultiplied blending is two nodes.** A `Blend` node draws clamp(rgb) at alpha a. An `X` child, bound
   `Already` in everything, draws `Add` with clamp(pm - clamp(rgb) a). The pair is exact while that Add part stays
   within 0..1.
@@ -3603,7 +3790,7 @@ cos 43 = 0.73 from ours.
   - billboard, stretched, horizontal, vertical and mesh renderers. Meshes are OBJ from `unity_dump.py`, its X
     mirror undone, **with their vertex colours** (its `#vc` lines; Effekseer, like Unity, multiplies them into the
     particle colour). Without them, skill N's FrontWave drew a solid yellow cup where the game draws wisps:
-    `SUBSTRACT_VERTEX_ALPHA` takes (1 - vertex alpha) off the noise. Its shockwave rings drew as wide solid discs.
+    `_SubstractVertexAlpha` takes (1 - vertex alpha) off the noise. Its shockwave rings drew as wide solid discs.
     An OBJ from an older dump gets a `mesh vertex colours unknown` note;
   - a velocity-aligned mesh flying outward from a circle, sphere, hemisphere or donut (Unity points its +Z along
     the velocity) is built as a turned model `<mesh>.out.efkmodel` (new x, y, z = y, -z, -x: forward to the spawn
@@ -3638,7 +3825,10 @@ cos 43 = 0.73 from ours.
     force field's gravity, so there it stays the force field at the mean (noted);
   - the texture sheet;
   - draw order by render queue.
-- **LineRenderers (rays)** become `YAxisFixed` sprites. Each quad runs from the first anchor up its +Y to the second.
+- **LineRenderers (rays)** become `YAxisFixed` sprites. Each quad runs from the first anchor up its +Y to the second,
+  turned in the runtime's own order (`turn_y_onto`: `Mat43f::RotationZXY`, so +Y goes to
+  (-sin z, cos z cos x, cos z sin x)). Until 2026-12-12 the turn was solved X then Z: bent rays drew as broken dashes
+  and straight rays ended off in depth; `test_runtime_turn_source` checks the formula against the pinned source.
   It grows at the RayView's `m_FadeInSpeed` from `launch`; without `launch`, it starts so that its tip reaches the
   second anchor at `start`.
   - **Fade-out:** RayView's own fade-out (`Studio.View.RayView`, read from WotR's Assembly-CSharp IL) starts at the
@@ -3652,10 +3842,18 @@ cos 43 = 0.73 from ours.
   - **Trajectory** (since 2026-12-07): RayView puts a vertex every `m_DistanceBetweenVertices` and moves each one by
     its `m_Trajectory` blueprint. `tools/unity/studio_trajectory.py` ports the game's formula
     (`Studio.Utility.TrajectoryCalculator.CalculateShift`, from the IL in
-    `out/edits/unity-studio-scripts-20261207/il/`) and finds the blueprint by its AssetId in the game's
-    `blueprints.zip` (the scene's `"blueprints"`, or `--blueprints`). The note says `flat, drawn straight (exact)`
-    for a trajectory that moves nothing (skill N's trajectory). 89 of WotR's 106 trajectory
-    blueprints bend. Without blueprints the note says the trajectory was not read, and the ray is drawn straight.
+    `out/edits/unity-studio-scripts-20261207/il/`) and finds the blueprint by its AssetId (the scene's
+    `"blueprints"`, or `--blueprints`). The note says `flat, drawn straight (exact)` for a trajectory that moves
+    nothing (skill N's trajectory). 89 of WotR's 106 trajectory blueprints bend. Without
+    blueprints the note says the trajectory was not read, and the ray is drawn straight.
+    - **Where the blueprints are.** WotR: `blueprints.zip`. Unity game B (since 2026-12-11): the modding template,
+      `Modding/WhRtModificationTemplate.tar`, read in place (a header walk of its 400k members takes 12 s). A folder
+      of `.jbp` works for either game.
+    - **RT's form.** Vectors are `{x, y, z}`, and a curve is a list of keys. RT's `AnimationCurveConverter` sets the
+      curve's wrap from every key that names one, so the last such key wins; with none, the curve keeps
+      ClampForever. `AddKey` keeps the keys sorted and drops a second key at the same time.
+    - **RT's random phase.** A looping offset's `RandomOffset` adds a per-cast phase, Range(-R, R), to its distance.
+      A build draws it at 0 and says so in the ray's note (`out/edits/unity-rtbp-20261211/`).
   - **Bent rays** (since 2026-12-07) are drawn as a chain of quads between the game's own vertices: a holder
     `<name> (ray)` and one `YAxisFixed` segment `<name> (ray) i/K` per pair of neighbouring vertices, each with its
     slice of the line's texture (`mainSpd.z` segment start, `mainSpd.w` 1 - its length, as fractions of the line),
@@ -3672,6 +3870,14 @@ cos 43 = 0.73 from ours.
     - Each segment is its own quad, so the outer corner of a sharp turn can open slightly, where Unity's line shares
       the corner point.
     - The `X` twin of an LDR build is a copy of each segment.
+  - **Texture scroll** (since 2026-12-11): RayView's `UpdateAlpha` sets its line material's main-texture offset every
+    tick to (-(A + `m_UV0XSpeed`) x `Time.time`, 0) (RT and WotR IL alike). A is `m_FadeInSpeed` x
+    `m_UV0XAlphaSpeedScale` while the line grows, and only with `m_ApplyFadeInSpeeedToUV0X`.
+    - The material's own offset is never drawn: the builder sets `mainST.zw` to 0 on every ray with a RayView.
+    - -`m_UV0XSpeed` adds to the shader's `_UV0Speed.x`: one ray's material, -3 and -2, scrolls at -1.
+    - The fade-in term is warned and not drawn; no ray in either game sets it.
+    - 6 of RT's 296 RayViews scroll, in three effects
+      (`out/edits/unity-rayscroll-20261211/`).
 - **Not built:** systems and LineRenderers whose material has `DISTORTION_ON`. They bend the backdrop and draw no
   colour, and in-battle distortion drew black in RPGReactor.
 - **Not built: sub-emitters** (since 2026-12-06), systems another system's SubModule names. Unity spawns them where a
@@ -3718,9 +3924,7 @@ hit, timing). Against the footage:
 ## Frames from a video
 
 `tools/video/vidframes.js` takes frames in headless Chrome, which decodes the game clips (H.264 MP4, WebM), with no
-ffmpeg. From 2026-11-07 (when the copy older notes name, under `out/edits/ot2-video-20261009/scratch/pylib/`,
-was swept) to 2026-12-07 the user's PC had no ffmpeg on `PATH`; since 2026-12-07 a standalone ffmpeg 9.0.1 is on the
-user `PATH`. Other machines and cloud sessions may have none:
+ffmpeg. Where there is no ffmpeg on `PATH`:
 
 ```bash
 node tools/video/vidframes.js "<video>" "<capture folder>/frames-1fps-<video name>" 1          # one frame a second
@@ -3832,9 +4036,7 @@ per capture folder (the user's rule, 2026-10-19). Pass it as `--store` to every
 command, `digest` included; the default `out/rdcdigest/` is only for tests. A
 store is self-contained (manifests hold no store path), and blobs are shared
 inside one store only. Before replaying a `.rdc`, look for its folder's
-`rdcdigest/`: all 170 OT0, OT2, BD2 and TS captures have one (list, audit and
-sizes: `out/edits/rdc-digest-v2-all-20261019/REPORT.md`; shader lists
-`out/edits/rdc-digest-all-20261019/pslist_{bd2,ot0,ot2}.txt`, TS
+`rdcdigest/`: all 170 OT0, OT2, BD2 and TS captures have one (TS shader list:
 `out/edits/ts-prep-20261015/shaders/ShaderIndex.csv`).
 
 ```bash
@@ -3949,7 +4151,7 @@ Digest version 2 adds, each on by default and recorded in `options`:
 - **`--compress`** (off, Windows): after digesting, `compact /exe:lzx` on every file of
   the store. Lossless and transparent: every reader opens the files as before.
 
-The exact digest (2026-10-20, `out/edits/rdc-yes-digest-pilot-20261020/NOTES.md`) is
+The exact digest (2026-10-20) is
 `--all-resources --contrib-dtype float --dynamic-cap 256 --buffer-cap 256 --dedup --compress`:
 every SRV of every draw stored, contributions in float, nothing over the snapshot cap
 (the largest so far, BD2's 8192x8192 R16 shadow maps, are 134 MB). Compressed, one
@@ -4102,8 +4304,6 @@ capture so far has tile 0, so positions print as stored).
 
 Index/API tests run without RenderDoc:
 `python tools/rdcdigest/test_rdcdigest.py --work out/tests/rdcdigest`.
-Worked replay-to-library copies and fresh comparison outputs:
-`out/edits/rdcdigest-index-codex-20261019/REPORT.md`.
 
 Keep the `.rdc` for what a digest cannot hold: interactive shader debugging
 (stepping a vertex or pixel, register values), arbitrary per-pixel history
@@ -4111,11 +4311,9 @@ Keep the `.rdc` for what a digest cannot hold: interactive shader debugging
 targets at events other than the saved points (non-kept passes such as bloom
 mips, UI, post), data of draws that were not kept (hashed only; rerun with
 `--all` or a wider `--ps-list`), buffer SRVs over 64 MB, MSAA targets, and any
-question nobody anticipated. Pilot numbers (TS portal captures):
-`out/edits/rdc-digest-pilot-20261019/REPORT.md` (v1) and
-`out/edits/rdcdigest-v2-20261019/REPORT.md` (v2). The full v2 run (170
+question nobody anticipated. The full v2 run (2026-10-19): 170
 captures plus 2 byte-identical copies, 132 GB of `.rdc` -> 28.4 GB of stores, 21.5 %; 79 s per capture,
-OT0 122 s) and its audit of every store: `out/edits/rdc-digest-v2-all-20261019/REPORT.md`.
+OT0 122 s.
 Most of a store is full-resolution float images: target dumps, dynamic
 snapshots and contributions are 87 % of it.
 

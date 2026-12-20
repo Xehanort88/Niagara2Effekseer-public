@@ -17,6 +17,12 @@ Steps, each of which stops the install on failure:
      effect reads it (variants sharing one folder), stage again beside copies of those files (and their renamed
      siblings) with `edit --shared-folder`, so the staged build makes the copier's exact choices; refuse if that build
      would rewrite a file another effect reads; lint and traps run on that build;
+  2d. refuse (exit 2) when sprites that ignore the animation scale (tools/effectjob/widths.py's copies, camoffset.py's
+     quads: the scale is inside their size) were sized for another scale than the one this install plays at (--scale,
+     else the animation's own, else 100), in this effect or in the twin and companion its sidecar names; more than 3 %
+     off counts. tools/install/bakedscale.py reads them and can rescale them; --baked-scale-ok "<reason>" installs
+     anyway. Sprites whose scale cannot be told are listed and do not stop it. With --no-animation and no --scale
+     nothing is refused: the HDR install that names the companion checks it;
   3. refuse if <project>/effects/<dest>.efkefc exists, unless --replace;
   4. build the spec straight into the project (resources are copied beside it, one shared Texture/ per folder)
      and require it to be byte-identical to the staged build, and every file already there that it writes to hold
@@ -37,6 +43,8 @@ Steps, each of which stops the install on failure:
   6. with --ingame, play it twice in a real battle with tools/ingame/run.js and report freeze, frames, ended:
      once as an uncovered cast (not preloaded) and, when the project has js/plugins/ReactorEffectPreload.js, once with
      the id preloaded (run.js --preload-id), the first-cast freeze a player sees with the plugin covering it.
+     --endless: the effect loops by design (an aura held while a state lasts): run.js --endless --max-frames 600, so
+     not ending is no failure (ending is a warning) and every other check stands.
 Standard library only. Prints the animation id.
 """
 import argparse, glob, hashlib, json, re, shutil, subprocess, sys
@@ -46,6 +54,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / 'tools') not in sys.path:
     sys.path.append(str(ROOT / 'tools'))   # efktool
 import efktool  # noqa: E402
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))   # bakedscale, when imported from elsewhere
+import bakedscale  # noqa: E402
 
 
 _undo = None     # set while files are going into the project (ProjectWrite.undo): a failure puts them back first
@@ -214,6 +225,55 @@ def check_staged(a, effect):
         fail('a material has a known trap (it compiles but draws wrong in the game):\n%s' % r.stdout[-1500:])
 
 
+def played_scales(anim_path, effect_name, anim_id, scale, no_animation):
+    """[(which animation, scale per cent)] this install leaves the effect playing at."""
+    if no_animation:
+        return [('--scale', scale)] if scale else []
+    entries = [e for e in json.loads(anim_path.read_text(encoding='utf-8')) if e]
+    own = lambda e: bakedscale.number(e.get('scale', 100)) or 100  # noqa: E731
+    if anim_id is not None:
+        return [('animation %d' % e['id'], scale or own(e)) for e in entries if e.get('id') == anim_id]
+    playing = [e for e in entries if e.get('effectName') == effect_name]
+    if not playing:
+        return [('the new animation', scale or 100)]
+    # --scale goes to the first entry that plays it (add_animation); any other keeps its own
+    return [('animation %d' % e['id'], (scale if i == 0 else None) or own(e)) for i, e in enumerate(playing)]
+
+
+def check_baked_scale(effects, played, reason):
+    """Step 2d. effects: [(label, file)], the staged build first, then the installed twin and companion."""
+    print('2d. sprites that ignore the animation scale')
+    wrong = []
+    for label, f in effects:
+        try:
+            found = bakedscale.read(f)
+        except (bakedscale.efkdump.DumpError, OSError, ValueError) as ex:
+            print('  %s: CANNOT TELL, unreadable: %s' % (label, (str(ex).splitlines() or [''])[0][:200]))
+            continue
+        print('  %s: %s' % (label, bakedscale.summary(found)))
+        for line in bakedscale.cannot_tell(found):
+            print('    ' + line)
+        if found and not played:
+            print('    no animation is installed with it, so there is no scale to compare with (pass --scale to check it '
+                  'here); the install of the HDR effect that names it checks it')
+        for who, scale in played:
+            lines = bakedscale.mismatch(found, scale)
+            if lines:
+                wrong.append('%s, %s:\n%s' % (label, who, '\n'.join(lines)))
+    if not wrong:
+        if reason:
+            print('  --baked-scale-ok not needed: nothing is sized for another scale')
+        return
+    if reason:
+        print('  BAKED SCALE ACCEPTED: %s\n%s' % (reason, '\n'.join(wrong)))
+        return
+    fail('sprites that ignore the animation scale were sized for another one than this install plays at; nothing was '
+         'installed.\n%s\nFix one of: install at the scale they were sized for (--scale); rebuild with install.scale set to '
+         'the new one; bring them to it with `python tools/install/bakedscale.py rescale <effect.efkefc> --scale <new> '
+         '--name <stem> --out <spec.edit.json>` (twin and companion too) and install that spec. If the size is meant, pass '
+         '--baked-scale-ok "<reason>".' % '\n'.join(wrong), 2)
+
+
 def add_animation(anim_path, effect_name, name, replace, display_type=None, offsets=None):
     raw_bytes = anim_path.read_bytes()
     raw = raw_bytes.decode('utf-8')
@@ -360,19 +420,30 @@ def main():
                         "ground, README § Building a Cascade effect)")
     p.add_argument('--scale', type=int, help="the animation's scale (%%); kept when omitted (100 for new animations). OT2: "
                    "ot2measure.py game prints the one that draws the game's screen share")
+    p.add_argument('--baked-scale-ok', metavar='REASON', help='install although sprites that ignore the animation scale '
+                   'were sized for another one (step 2d), with why; the reason is printed')
     p.add_argument('--tool', type=Path, help='Niagara2Efk.dll (default: the build that wrote the spec\'s source effect, '
                    'so the install keeps its format: tools/efktool.py)')
     p.add_argument('--catalogue', type=Path, default=ROOT / 'out/catalogue.json')
     p.add_argument('--work', type=Path, help='staging folder (default out/install/<effect name>)')
     p.add_argument('--ingame', action='store_true', help='play it in a real battle afterwards (tools/ingame/run.js)')
+    p.add_argument('--endless', action='store_true',
+                   help='with --ingame: the effect loops by design, so not ending in battle is no failure '
+                        '(run.js --endless, 600 game frames a play)')
     p.add_argument('--port', type=int, default=8798)
     p.add_argument('--hdr', type=Path, help='HDR sidecar to install beside the effect (default: <spec name>.hdr.json beside the spec)')
     p.add_argument('--hdr-fallback', help="name of the installed graded twin, written into the sidecar's fallback")
     p.add_argument('--no-animation', action='store_true', help='install and lint effect/resources without changing Animations.json')
     a = p.parse_args()
     if a.no_animation and (a.name is not None or a.id is not None or a.ingame): fail('--no-animation cannot be combined with --name, --id or --ingame', 2)
+    if a.endless and not a.ingame: fail('--endless needs --ingame', 2)
     if not a.no_animation and (a.id is None) == (a.name is None):
         fail('pass --name (a new animation) or --id (an existing one)', 2)
+
+    if a.baked_scale_ok is not None and len(a.baked_scale_ok.split()) < 2:
+        fail('--baked-scale-ok needs a reason in words', 2)
+    if a.scale is not None and a.scale <= 0:
+        fail('--scale must be above 0', 2)
 
     project, spec = a.project.resolve(), a.spec.resolve()
     if a.tool is None:
@@ -397,7 +468,7 @@ def main():
     if a.hdr and not side_src.is_file():
         fail('missing ' + str(side_src), 2)
     side_dst = target.with_name(target.stem + '.hdr.json')
-    side = None
+    side, partners = None, []
     if side_src.is_file():
         side = hdr_sidecar(side_src, a.hdr_fallback)
         fb = side['fallback']
@@ -408,11 +479,13 @@ def main():
             fail('HDR fallback twin %s is not installed: install order: twin, companion, then the HDR effect (or pass --hdr-fallback)' % twin, 2)
         if twin.with_name(twin.stem + '.hdr.json').exists():
             fail('HDR fallback twin %s has its own sidecar: the fallback must be a normally graded effect' % twin, 2)
+        partners.append(('its twin ' + twin.stem, twin))
         if side.get('companion'):
             cp = side['companion']
             companion = project / 'effects' / (cp + '.efkefc') if '/' in cp else target.with_name(cp + '.efkefc')
             if companion.resolve() in (target.resolve(), twin.resolve()) or not companion.is_file() or companion.with_suffix('.hdr.json').exists():
                 fail('HDR companion %s must be a separate installed ordinary effect without a sidecar; install order: twin, companion, then the HDR effect' % companion, 2)
+            partners.append(('its companion ' + companion.stem, companion))
         if 'intensityKeys' in side.get('bloom', {}):
             # runtimes before 20261031.2 accept the sidecar and play bloom.intensity, the keys silently ignored
             m = re.search(r'RPG_REACTOR_RUNTIME_REVISION = "([0-9.]+)"', (project / 'js/reactor_main.js').read_text(encoding='utf-8'))                 if (project / 'js/reactor_main.js').is_file() else None
@@ -501,6 +574,8 @@ def main():
         rels = staged_files(mirror, staged)
     new = [r for r in rels if not (dest_dir / r).exists()]
     print('  %d resource file(s): %d new, %d already in the project' % (len(rels), len(new), len(rels) - len(new)))
+    check_baked_scale([(leaf, staged)] + partners, played_scales(anim_path, dest, a.id, a.scale, a.no_animation),
+                      a.baked_scale_ok)
 
     # 3 and 4 as one: a failure from here on leaves the project as it was (ProjectWrite)
     print('3. install into ' + str(target))
@@ -545,14 +620,21 @@ def main():
             print('  (no js/plugins/ReactorEffectPreload.js in the project: preloaded case not measured)')
         for label, extra in cases:
             print('  ' + label + ':')
-            r = run(['node', ROOT / 'tools/ingame/run.js', '--project', project, '--out', work / 'ingame', '--ids', anim_id,
-                     '--repeat', 2, '--port', a.port] + extra, cwd=ROOT)
+            r = run(ingame_argv(project, work, anim_id, a.port, extra, a.endless), cwd=ROOT)
             for line in r.stdout.splitlines():
                 if line.startswith('time-') or line.startswith('INGAME'):
                     print('    ' + re.sub(r'\s+', ' ', line))
             if r.returncode != 0:
                 fail('in-game run exit %d' % r.returncode)
     print('INSTALL OK: %s as animation %d' % (dest, anim_id))
+
+
+def ingame_argv(project, work, anim_id, port, extra=(), endless=False):
+    """tools/ingame/run.js's command for the in-game check: two plays of the animation. endless: the effect loops by
+    design, so run.js takes not ending as its due (--endless) and 600 game frames a play are enough to see it play
+    (an aura read INSTALL FAIL on every install for not ending, 2026-12-12)."""
+    return (['node', ROOT / 'tools/ingame/run.js', '--project', project, '--out', work / 'ingame', '--ids', anim_id,
+             '--repeat', 2, '--port', port] + list(extra) + (['--endless', '--max-frames', 600] if endless else []))
 
 
 if __name__ == '__main__':

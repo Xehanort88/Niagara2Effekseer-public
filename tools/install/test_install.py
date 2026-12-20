@@ -413,6 +413,16 @@ def main():
         '--dest','Edited/HDR/Body','--no-animation','--tool',str(a.tool),'--work',str(work/'stage-body')],capture_output=True,text=True)
     require(r.returncode==0 and anim_file.read_bytes()==before,r.stdout+r.stderr)
     passed += 1; print('PASS --no-animation installs without changing Animations.json bytes')
+    r = subprocess.run([sys.executable,str(ROOT/'tools/install/install.py'),'--project',str(project),'--spec',str(lspec),
+        '--dest','Edited/HDR/Body2','--name','Body2','--endless','--tool',str(a.tool),'--work',str(work/'stage-body2')],capture_output=True,text=True)
+    require(r.returncode==2 and '--endless needs --ingame' in r.stdout+r.stderr and anim_file.read_bytes()==before
+            and not (project/'effects/Edited/HDR/Body2.efkefc').exists(),r.stdout+r.stderr)
+    sys.path.insert(0,str(ROOT/'tools/install')); import install as I
+    plain=[str(x) for x in I.ingame_argv(project,work,7,8999,['--preload-id'])]
+    loop=[str(x) for x in I.ingame_argv(project,work,7,8999,['--preload-id'],endless=True)]
+    require('--endless' not in plain and '--max-frames' not in plain and loop[:len(plain)]==plain
+            and loop[len(plain):]==['--endless','--max-frames','600'],(plain,loop))
+    passed += 1; print('PASS --endless passes run.js --endless --max-frames 600, and needs --ingame')
     for fields in [{'companion':''},{'companion':None},{'companion':'Body.efkefc'},{'companion':'T-ldr'},{'companionOccludes':1},
                    {'companion':'T-hdr'},{'companion':'Missing'},{'companion':'T-hdr2'}]:
         side.write_text(json.dumps(dict(good,**fields)))

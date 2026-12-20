@@ -2,7 +2,8 @@
 // Shared by run.js (exit status) and compare.js (is a capture usable evidence).
 //
 // failures: the job did not measure what it was asked to (timeout, page or
-//   engine error, effect load error, animation never started or never ended,
+//   engine error, effect load error, animation never started or never ended
+//   (unless --endless: endlessRequested),
 //   a --preload-id cold play whose effect was not loaded before the cast).
 // warnings: the job measured it, but something around it needs a look (console
 //   errors, the preload plugin timing out). They never change the exit status.
@@ -35,7 +36,10 @@ function verdict(r) {
     if (p.loadPending) failures.push(`${k} play: effect never finished loading (the runtime reported neither load nor error: the runtime refuses an effect with more than 1024 rendering nodes, images, models or curves this way, run lint --strict on it; else a corrupt file)`);
     if (p.stalled) failures.push(`${k} play: the game stopped updating (no new game frame for 600 browser frames)`);
     else if (p.requestToStartMs === null || p.requestToStartMs === undefined) failures.push(`${k} play: animation never started within 3000 game frames of the request`);
-    else if (!p.ended) failures.push(`${k} play: animation did not end within ${p.frameLimit || 3000} game frames (--max-frames)`);
+    // --endless (an effect that loops by design, an aura, 2026-12-12): not ending is what it should do, and an
+    // end within the limit is worth a look; without it, an install of a looping effect read INSTALL FAIL every time
+    else if (!p.ended && !r.endlessRequested) failures.push(`${k} play: animation did not end within ${p.frameLimit || 3000} game frames (--max-frames)`);
+    else if (p.ended && r.endlessRequested) warnings.push(`${k} play: --endless, but the animation ended within ${p.frameLimit || 3000} game frames`);
   }
   if (r.cold && !r.warm && measured) failures.push('time mode result has no warm play');
   // --preload-id asked for the covered cast; a cold play that still loaded the
@@ -53,7 +57,8 @@ function verdict(r) {
     failures.push(`--seed ${r.seedRequested}: no Effekseer play was seeded (context.play not reached through Graphics.effekseer's prototype)`);
   if (r.capture) {
     if (!(r.capture.frames >= 0)) failures.push('capture: animation never started (no frame captured)');
-    else if (!r.capture.ended) failures.push(`capture: animation did not end within ${r.capture.captureSeconds || 120} s (--capture-seconds; capture is incomplete)`);
+    else if (!r.capture.ended && !r.endlessRequested) failures.push(`capture: animation did not end within ${r.capture.captureSeconds || 120} s (--capture-seconds; capture is incomplete)`);
+    else if (r.capture.ended && r.endlessRequested) warnings.push(`capture: --endless, but the animation ended within ${r.capture.captureSeconds || 120} s`);
   }
   // --hdr-float reads the light buffer at the overlay's MSAA resolve: a capture that saw none measured nothing
   if (r.hdrFloatRequested && r.capture && measured) {
