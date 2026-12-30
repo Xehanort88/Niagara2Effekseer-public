@@ -39,12 +39,19 @@ Steps, each of which stops the install on failure:
      engine's contract (version 1, gradeInput hdr, a grade declaring tmOut, six bloom sizes/tints) before anything is
      built, its fallback twin must already be installed and not be HDR itself (--hdr-fallback NAME renames it), and it
      is written beside the installed .efkefc; a sidecar left over from an earlier HDR install of the same name stops a
-     non-HDR reinstall;
+     non-HDR reinstall. A fallback that names another round's twin is refused (exit 2): Glow r15's sidecar fell
+     back to r12's graded twin, so with HDR off the game played the older round (2026-12-21). A fallback holding a
+     round token (a name part with a digit: r12, m9, g1026) that the HDR effect's name lacks is another round's
+     (tools/install/kept.py other_round); --other-round-fallback "<reason>" installs it anyway, printing the reason;
   6. with --ingame, play it twice in a real battle with tools/ingame/run.js and report freeze, frames, ended:
      once as an uncovered cast (not preloaded) and, when the project has js/plugins/ReactorEffectPreload.js, once with
      the id preloaded (run.js --preload-id), the first-cast freeze a player sees with the plugin covering it.
      --endless: the effect loops by design (an aura held while a state lasts): run.js --endless --max-frames 600, so
      not ending is no failure (ending is a warning) and every other check stands.
+After the install, a round no kept entry covers (tools/install/kept.py: the effect, and for an HDR effect the twin and
+companion its sidecar names, compared by no entry of the kept list, --kept) gets a WARNING: put its manifest on the
+kept list (new-round skill) or list it in kept-exempt.json with the reason. A warning only: a new round is installed
+before its entry is added; final.py refuses an uncovered round.
 Standard library only. Prints the animation id.
 """
 import argparse, glob, hashlib, json, re, shutil, subprocess, sys
@@ -57,6 +64,7 @@ import efktool  # noqa: E402
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.append(str(Path(__file__).resolve().parent))   # bakedscale, when imported from elsewhere
 import bakedscale  # noqa: E402
+import kept as KP  # noqa: E402
 
 
 _undo = None     # set while files are going into the project (ProjectWrite.undo): a failure puts them back first
@@ -413,7 +421,7 @@ def main():
                    help='0: each target (default for new animations); 1: target group; 2: screen. Existing entries are kept when omitted.')
     p.add_argument('--offset-x', type=int, help="the animation's offsetX (screen px); kept when omitted (0 for new animations)")
     p.add_argument('--offset-y', type=int, help="the animation's offsetY (screen px, + is down); kept when omitted (0 for new "
-                   'animations). a UE 4.23 study effect: displayType 2, offsetY 130 puts its dome on the ground mid-frame')
+                   'animations). Glow r7: displayType 2, offsetY 130 puts its dome on the ground mid-frame')
     p.add_argument('--align-bottom', choices=('true', 'false'),
                    help="the animation's Align Bottom: true plays it on the target's feet, false on its middle (the "
                         "engine's default); kept when omitted. OT2 and BD2 effects stand on the feet (origin on the "
@@ -434,6 +442,9 @@ def main():
     p.add_argument('--hdr', type=Path, help='HDR sidecar to install beside the effect (default: <spec name>.hdr.json beside the spec)')
     p.add_argument('--hdr-fallback', help="name of the installed graded twin, written into the sidecar's fallback")
     p.add_argument('--no-animation', action='store_true', help='install and lint effect/resources without changing Animations.json')
+    p.add_argument('--other-round-fallback', metavar='REASON',
+                   help="install an HDR effect whose sidecar fallback names another round's twin (step 4b), with why")
+    p.add_argument('--kept', type=Path, default=KP.KEPT, help='the kept list the round is checked against (default %(default)s)')
     a = p.parse_args()
     if a.no_animation and (a.name is not None or a.id is not None or a.ingame): fail('--no-animation cannot be combined with --name, --id or --ingame', 2)
     if a.endless and not a.ingame: fail('--endless needs --ingame', 2)
@@ -442,6 +453,8 @@ def main():
 
     if a.baked_scale_ok is not None and len(a.baked_scale_ok.split()) < 2:
         fail('--baked-scale-ok needs a reason in words', 2)
+    if a.other_round_fallback is not None and len(a.other_round_fallback.split()) < 2:
+        fail('--other-round-fallback needs a reason in words', 2)
     if a.scale is not None and a.scale <= 0:
         fail('--scale must be above 0', 2)
 
@@ -479,6 +492,13 @@ def main():
             fail('HDR fallback twin %s is not installed: install order: twin, companion, then the HDR effect (or pass --hdr-fallback)' % twin, 2)
         if twin.with_name(twin.stem + '.hdr.json').exists():
             fail('HDR fallback twin %s has its own sidecar: the fallback must be a normally graded effect' % twin, 2)
+        other = KP.other_round(dest, fb)
+        if other and a.other_round_fallback is None:
+            fail('HDR sidecar fallback %r is another round\'s twin (%s: not in %s): with HDR off the game would play '
+                 'that round (Glow r15 fell back to r12). Build and install this round\'s own graded twin and name '
+                 'it (--hdr-fallback), or pass --other-round-fallback "<reason>"' % (fb, ', '.join(other), Path(dest).name), 2)
+        if other:
+            print('  fallback %s is another round (%s), installed anyway: %s' % (fb, ', '.join(other), a.other_round_fallback))
         partners.append(('its twin ' + twin.stem, twin))
         if side.get('companion'):
             cp = side['companion']
@@ -596,6 +616,7 @@ def main():
 
         if a.no_animation:
             _undo = None
+            kept_warning(project, dest, a.kept)
             print('INSTALL OK: %s (no animation; Animations.json unchanged)' % dest)
             return
         print('4. animation')
@@ -626,7 +647,25 @@ def main():
                     print('    ' + re.sub(r'\s+', ' ', line))
             if r.returncode != 0:
                 fail('in-game run exit %d' % r.returncode)
+    kept_warning(project, dest, a.kept)
     print('INSTALL OK: %s as animation %d' % (dest, anim_id))
+
+
+def kept_warning(project, dest, kept_file):
+    """A WARNING when no kept entry covers the round just installed (kept.py check_round); never a refusal."""
+    try:
+        st, d = KP.check_round(project, dest, kept_file)
+    except (OSError, ValueError, KeyError) as ex:
+        print('  WARNING: KEPT LIST unreadable (%s): %s' % (kept_file, ex))
+        return
+    if st == 'NO KEPT LIST':
+        print('  WARNING: KEPT LIST %s not found: the kept-effects baseline cannot cover this round' % d)
+    elif st == 'UNCOVERED':
+        print('  WARNING: KEPT LIST: no kept entry covers %s, so a tool change can alter this round unseen. Add its '
+              'manifest to %s (new-round skill), or list it in %s with the reason (tools/install/kept.py)'
+              % (', '.join(d), kept_file, Path(kept_file).with_name(KP.EXEMPT_NAME)))
+    elif st == 'EXEMPT':
+        print('  kept list: not covered, exempt: %s' % d)
 
 
 def ingame_argv(project, work, anim_id, port, extra=(), endless=False):

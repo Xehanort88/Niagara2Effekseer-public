@@ -6,7 +6,7 @@ every refusal writes nothing; a failure part way through leaves nothing behind.
     python tools/install/test_final.py --work out/tests/install-final
 """
 import argparse, io, json, shutil, struct, sys
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,7 +75,18 @@ def setup(work, draft_indented=True, overlay=True):
         (draft / 'js').mkdir(parents=True)
         (draft / 'js' / 'reactor_hdr_overlay.js').write_text('//', encoding='utf-8')
     export.mkdir()
+    kept(work, src)
     return src, draft, export
+
+
+def kept(work, src, dests=('ldr', 'hdr', 'companion')):
+    """work/kept/kept.json: one chain entry whose outputs are the round's files in src (kept.py counts them covered)."""
+    k = work / 'kept'
+    k.mkdir(parents=True, exist_ok=True)
+    (k / 'chain.json').write_text(json.dumps({'schema': 'keptchain/1', 'project': str(src), 'steps': [], 'outputs': [
+        {'file': 'x', 'dest': 'Edited/G/Fx/r1/Fx-r2-%s' % d} for d in dests]}), encoding='utf-8')
+    (k / 'kept.json').write_text(json.dumps([{'name': 'fx-r2', 'chain': str(k / 'chain.json')}]), encoding='utf-8')
+    return k / 'kept.json'
 
 
 def look(work, src, **verdicts):
@@ -92,6 +103,8 @@ def look(work, src, **verdicts):
 def final(work, src, draft, export, *extra, ids=(2, 3)):
     if '--look' not in extra and '--bare' not in extra and (src / 'effects/Edited/G/Fx/r1').is_dir():
         extra += ('--look', str(look(work, src)))
+    if '--kept' not in extra:
+        extra += ('--kept', str(work / 'kept' / 'kept.json'))
     extra = [x for x in extra if x != '--bare']
     out = io.StringIO()
     with redirect_stdout(out):
@@ -209,6 +222,65 @@ def main():
           and rec['look_accepted'] == 'I like it brighter' and any('footage FAIL' in x for x in rec['look']), (out, rec))
     code, out = final(work / 'i', src, draft, export, '--bare', '--apply')
     check('final: a round already in both places needs no look file', code == 0 and 'already there: kept' in out, out)
+
+    # the kept list: no final round the kept-effects baseline does not compare (2026-12-21: no BD2 round was on it)
+    src, draft, export = setup(work / 'k')
+    before = snapshot(src, draft, export)
+    go = lambda *x: final(work / 'k', src, draft, export, *x)
+    code, out = go()
+    check('final: the plan names the kept entry that covers each animation', code == 0
+          and 'kept: Edited/G/Fx/r1/Fx-r2-hdr: covered by kept entry fx-r2' in out, out)
+    kept(work / 'k', src, dests=('hdr', 'companion'))
+    code, out = go()
+    check('final: a plan whose twin no kept entry covers says --apply would be refused', code == 0
+          and 'would be REFUSED' in out and 'no kept entry covers Edited/G/Fx/r1/Fx-r2-ldr' in out, out)
+    code, out = go('--apply')
+    check('final: an uncovered round is refused, nothing written', code == 2 and 'the round is not kept' in out
+          and snapshot(src, draft, export) == before, out)
+    code, out = go('--kept', str(work / 'k' / 'none.json'), '--apply')
+    check('final: a missing kept list is refused too', code == 2 and 'no kept list' in out, out)
+    try:
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            go('--apply', '--not-kept', 'test')
+        refused = False
+    except SystemExit as ex:
+        refused = ex.code == 2
+    check('final: --not-kept needs a reason of two words or more', refused)
+    (work / 'k' / 'kept' / 'kept-exempt.json').write_text(json.dumps([{'effects': ['Edited/G/Fx/r1/Fx-r2-ldr'],
+                                                                       'reason': 'test round, never rebuilt'}]), encoding='utf-8')
+    code, out = go()
+    check("final: a round exempt in kept-exempt.json passes, with the list's reason", code == 0
+          and 'not covered, exempt: test round, never rebuilt' in out and 'would be REFUSED' not in out, out)
+    (work / 'k' / 'kept' / 'kept-exempt.json').unlink()
+    code, out = go('--apply', '--not-kept', 'a study round the user wants kept as it is')
+    rec = json.loads((work / 'k/finals.jsonl').read_text(encoding='utf-8').splitlines()[-1])
+    check('final: --not-kept with a reason goes through, the reason on record', code == 0 and 'FINAL OK' in out
+          and rec['not_kept'] == 'a study round the user wants kept as it is', (out, rec))
+    # an HDR effect that falls back to another round's twin: with HDR off the game plays that round
+    src, draft, export = setup(work / 'm')
+    d = src / 'effects/Edited/G/Fx/r1'
+    shutil.copy2(d / 'Fx-r2-ldr.efkefc', d / 'Fx-r1-ldr.efkefc')
+    (d / 'Fx-r2-hdr.hdr.json').write_text(json.dumps({'version': 1, 'fallback': 'Fx-r1-ldr',
+                                                      'companion': 'Fx-r2-companion'}), encoding='utf-8')
+    anims = json.loads((src / 'data/Animations.json').read_text(encoding='utf-8'))
+    anims[2]['effectName'] = 'Edited/G/Fx/r1/Fx-r1-ldr'
+    write_anims(src, anims[1:], indented=False)
+    kept(work / 'm', src, dests=('hdr', 'companion'))
+    (work / 'm' / 'kept' / 'chain.json').write_text(json.dumps({'schema': 'keptchain/1', 'project': str(src), 'steps': [],
+        'outputs': [{'file': 'x', 'dest': 'Edited/G/Fx/r1/Fx-r%s' % t} for t in ('2-hdr', '2-companion', '1-ldr')]}),
+        encoding='utf-8')
+    lk = work / 'm' / 'look.json'
+    lk.write_text(json.dumps({'version': 1, 'effects': {F.sha(d / 'Fx-r1-ldr.efkefc'): {'edge': {'verdict': 'OK'}},
+                                                        F.sha(d / 'Fx-r2-hdr.efkefc'): {'edge': {'verdict': 'OK'},
+                                                                                       'footage': {'verdict': 'PASS'}}}}),
+                  encoding='utf-8')
+    before = snapshot(src, draft, export)
+    go = lambda *x: final(work / 'm', src, draft, export, '--look', str(lk), *x)
+    code, out = go('--apply')
+    check("final: an HDR sidecar falling back to another round's twin is refused, nothing written", code == 2
+          and "fallback Fx-r1-ldr is another round's twin (r1)" in out and snapshot(src, draft, export) == before, out)
+    code, out = go('--apply', '--other-round-fallback', 'the user chose the r1 twin for HDR off')
+    check('final: --other-round-fallback with a reason goes through', code == 0 and 'FINAL OK' in out, out)
 
     # one entry per line is kept as such
     src, draft, export = setup(work / 'f', draft_indented=False)

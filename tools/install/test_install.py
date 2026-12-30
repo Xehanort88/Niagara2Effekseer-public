@@ -320,6 +320,67 @@ def main():
     require('has its own sidecar' in out, out)
     passed += 1; print('PASS a fallback that is the effect itself or another HDR effect is refused')
 
+    # another round's twin as the fallback: Glow r15's sidecar fell back to r12's (2026-12-21)
+    rdir = project / 'effects/Edited/RR'      # its own folder: the retire tests below scan Edited/HDR for orphans
+    rdir.mkdir()
+    for leaf in ('R-r1-graded', 'R-r2-graded'):
+        (rdir / (leaf + '.efkefc')).write_bytes((hdr_dir / 'T-ldr.efkefc').read_bytes())
+    rspec, rside = src / 'R-r2-hdr.edit.json', src / 'R-r2-hdr.hdr.json'
+    rspec.write_text(spec.read_text())
+    rside.write_text(json.dumps(dict(good, fallback='R-r1-graded')))
+    before = (project / 'data/Animations.json').read_bytes()
+    out = put('Edited/RR/R-r2-hdr', rspec, code=2)
+    require("another round's twin (r1: not in R-r2-hdr)" in out and not (rdir / 'R-r2-hdr.efkefc').exists()
+            and (project / 'data/Animations.json').read_bytes() == before, out)
+    out = put('Edited/RR/R-r2-hdr', rspec, '--other-round-fallback', 'yes', code=2)
+    require('needs a reason in words' in out and not (rdir / 'R-r2-hdr.efkefc').exists(), out)
+    out = put('Edited/RR/R-r2-hdr', rspec, '--other-round-fallback', 'the user keeps the r1 twin')
+    require('installed anyway: the user keeps the r1 twin' in out and (rdir / 'R-r2-hdr.efkefc').exists(), out)
+    out = put('Edited/RR/R-r2-hdr', rspec, '--replace', '--hdr-fallback', 'R-r2-graded')
+    require('another round' not in out and json.loads((rdir / 'R-r2-hdr.hdr.json').read_text())['fallback'] == 'R-r2-graded', out)
+    passed += 1; print("PASS an HDR fallback naming another round's twin is refused; --other-round-fallback with a reason installs it")
+
+    # the kept list: a warning when no kept entry covers the round, none when one does, the reason of an exemption
+    klist = work / 'kept' / 'kept.json'
+    klist.parent.mkdir()
+    out = put('Edited/RR/R-r2-hdr', rspec, '--replace', '--hdr-fallback', 'R-r2-graded', '--kept', str(klist))
+    require('WARNING: KEPT LIST %s not found' % klist in out and 'INSTALL OK' in out, out)
+    man = work / 'kept' / 'r2.json'
+    man.write_text(json.dumps({'systems': [{'id': 'R', 'builds': [{'name': 'R'}]}], 'combine': {'name': 'R-r2-{variant}'},
+                               'variants': {'hdr': {}}, 'install': {'project': str(project), 'dest': 'Edited/RR/R-r2-{variant}'}}))
+    klist.write_text(json.dumps([{'name': 'r2', 'manifest': str(man)}]))
+    out = put('Edited/RR/R-r2-hdr', rspec, '--replace', '--hdr-fallback', 'R-r2-graded', '--kept', str(klist))
+    require('WARNING: KEPT LIST: no kept entry covers Edited/RR/R-r2-graded,' in out and 'INSTALL OK' in out, out)
+    man.write_text(json.dumps(dict(json.loads(man.read_text()), variants={'graded': {}, 'hdr': {}})))
+    out = put('Edited/RR/R-r2-hdr', rspec, '--replace', '--hdr-fallback', 'R-r2-graded', '--kept', str(klist))
+    require('KEPT LIST' not in out and 'INSTALL OK' in out, out)
+    klist.write_text('[]')
+    (klist.parent / 'kept-exempt.json').write_text(json.dumps([{'effects': ['Edited/RR/R-*'], 'reason': 'a test round'}]))
+    out = put('Edited/RR/R-r2-hdr', rspec, '--replace', '--hdr-fallback', 'R-r2-graded', '--kept', str(klist))
+    require('kept list: not covered, exempt: a test round' in out and 'WARNING' not in out, out)
+    passed += 1; print('PASS install warns on a round no kept entry covers (twin included), not on a covered or exempt one')
+
+    # kept.py's own commands: `uncovered` per animation, whole folder names; `fallbacks` per installed sidecar
+    kp = lambda *x: subprocess.run([sys.executable, str(ROOT / 'tools/install/kept.py'), *x, '--project', str(project)],
+                                   capture_output=True, text=True)
+    r = kp('uncovered', '--kept', str(klist), '--under', 'Edited/RR')
+    require(r.returncode == 0 and 'EXEMPT' in r.stdout and 'R-r2-hdr: a test round' in r.stdout, r.stdout + r.stderr)
+    (klist.parent / 'kept-exempt.json').unlink()
+    r = kp('uncovered', '--kept', str(klist), '--under', 'Edited/RR')
+    require(r.returncode == 1 and 'UNCOVERED' in r.stdout and 'Edited/RR/R-r2-graded' in r.stdout, r.stdout + r.stderr)
+    r = kp('uncovered', '--kept', str(klist), '--under', 'Edited/R')
+    require(r.returncode == 0 and 'Edited/RR' not in r.stdout, r.stdout + r.stderr)
+    r = kp('fallbacks', '--under', 'Edited/RR')
+    require(r.returncode == 0 and 'STAND-IN' not in r.stdout, r.stdout + r.stderr)
+    rs = rdir / 'R-r2-hdr.hdr.json'
+    keep = rs.read_bytes()
+    rs.write_text(json.dumps(dict(json.loads(keep), fallback='R-r1-graded')))
+    r = kp('fallbacks', '--under', 'Edited/RR')
+    rs.write_bytes(keep)
+    require(r.returncode == 1 and 'STAND-IN Edited/RR/R-r2-hdr: fallback R-r1-graded is another round (r1)' in r.stdout,
+            r.stdout + r.stderr)
+    passed += 1; print('PASS kept.py uncovered lists each animation (exit 1 on a gap, --under by whole folder), fallbacks each stand-in')
+
     side.write_text(json.dumps(good))
     put('Edited/HDR/Glow', lspec, '--hdr', str(side))
     out = put('Edited/HDR/Glow', lspec, '--replace', code=2)

@@ -27,6 +27,12 @@ An effect called final is installed in the draft game project and copied to <exp
      beside its footage (2026-12-19). A CUT or FAIL the user has seen and wants anyway takes --look-accepted with
      their words; a skill with no footage takes --no-footage with the reason. A missing check takes neither. A round
      that is already in both places needs none.
+  5. the kept list (tools/install/kept.py): every animation's round (the effect, its twin and companion) must be
+     covered by an entry of the kept-effects baseline (--kept, default kept.py's list) or exempt there with a reason.
+     Refused otherwise, unless --not-kept gives the reason: no BD2 round installed by 2026-12-21 was on the list, so
+     a builder change could alter a final round unseen. An HDR sidecar whose fallback names another round's twin
+     (Glow r15 playing r12 with HDR off) is refused unless --other-round-fallback gives the reason. A round that is
+     already in both places needs neither.
 Every file written is read back against the source. Without --apply it only prints the plan. With --apply, a failure
 removes the files this run made and puts Animations.json back; Animations.json is re-read just before it is written
 and the write is refused if it changed meanwhile (another session, or the editor). Each run that writes is recorded
@@ -34,6 +40,9 @@ in out/final/finals.jsonl. Standard library only.
 """
 import argparse, datetime, hashlib, json, re, shutil, subprocess, sys
 from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import kept as KP
 
 ROOT = Path(__file__).resolve().parents[2]
 EXT = ('png', 'dds', 'tga', 'jpg', 'jpeg', 'bmp', 'efkmodel', 'mqo', 'efkmat', 'efkmatd', 'efkcurve', 'efkproc', 'wav',
@@ -219,6 +228,34 @@ def look_problems(effects, looks, accepted, no_footage):
     return problems, lines
 
 
+def kept_problems(source, effects, kept_file, not_kept, other_ok):
+    """(problems, lines): the rounds no kept entry covers and the HDR fallbacks that name another round."""
+    problems, lines = [], []
+    for x in effects:
+        if x['id'] is None:
+            continue
+        st, d = KP.check_round(source, x['name'], kept_file)
+        if st == 'COVERED':
+            lines.append('%s: covered by kept entry %s' % (x['name'], ', '.join(d)))
+        elif st == 'EXEMPT':
+            lines.append('%s: not covered, exempt: %s' % (x['name'], d))
+        else:
+            why = 'no kept list %s' % d if st == 'NO KEPT LIST' else 'no kept entry covers %s' % ', '.join(d)
+            lines.append('%s: %s' % (x['name'], why))
+            if not not_kept:
+                problems.append('%s: %s: add the round to the kept list (README \u00a7 Kept-effects baseline), or '
+                                '--not-kept with the reason' % (x['name'], why))
+        if x['hdr'] and x.get('fallback'):
+            other = KP.other_round(x['name'], x['fallback'])
+            if other:
+                lines.append('%s: fallback %s is another round (%s)' % (x['name'], x['fallback'], ', '.join(other)))
+                if not other_ok:
+                    problems.append('%s: HDR fallback %s is another round\'s twin (%s): install this round\'s own '
+                                    'twin, or --other-round-fallback with the reason' % (x['name'], x['fallback'],
+                                                                                         ', '.join(other)))
+    return problems, lines
+
+
 def run(a):
     source, draft = Path(a.source), Path(a.draft)
     effects, files, owner = gather(source, a.ids)
@@ -266,10 +303,18 @@ def run(a):
         print('  look: ' + ln)
     if a.look_accepted:
         print('  look accepted by the user: "%s"' % a.look_accepted)
-    if problems and written:
+    kp, kl = kept_problems(source, effects, a.kept, a.not_kept, a.other_round_fallback)
+    for ln in kl:
+        print('  kept: ' + ln)
+    if a.not_kept:
+        print('  not on the kept list: "%s"' % a.not_kept)
+    if a.other_round_fallback:
+        print('  other-round fallback: "%s"' % a.other_round_fallback)
+    if (problems or kp) and written:
         if a.apply:
-            raise Refused('\n  '.join(['the look is not checked:'] + problems))
-        print('  --apply would be REFUSED:\n    ' + '\n    '.join(problems))
+            raise Refused('\n  '.join((['the look is not checked:'] + problems if problems else []) +
+                                       (['the round is not kept:'] + kp if kp else [])))
+        print('  --apply would be REFUSED:\n    ' + '\n    '.join(problems + kp))
     rm = export / 'README.txt'
     write_readme = not rm.is_file() or rm.read_text(encoding='utf-8', errors='replace').startswith(README_MARK)
     if not write_readme:
@@ -316,7 +361,8 @@ def run(a):
     rec = {'date': datetime.datetime.now().isoformat(timespec='seconds'), 'game': a.game, 'folder': folder,
            'source': str(source.resolve()), 'draft': str(draft.resolve()), 'export': str(export),
            'ids': {str(k): v for k, v in ids.items()}, 'files': sorted(files),
-           'look': look, 'look_accepted': a.look_accepted, 'no_footage': a.no_footage}
+           'look': look, 'look_accepted': a.look_accepted, 'no_footage': a.no_footage, 'kept': kl,
+           'not_kept': a.not_kept, 'other_round_fallback': a.other_round_fallback}
     log = Path(a.record)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open('a', encoding='utf-8') as fh:
@@ -339,8 +385,15 @@ def main(argv=None):
     p.add_argument('--look', action='append', metavar='FILE', help='look file of tools/ingame/lookcheck.py --out (repeatable)')
     p.add_argument('--look-accepted', metavar='WORDS', help="the user's words taking a CUT or FAIL they have seen")
     p.add_argument('--no-footage', metavar='WHY', help='why no footage check exists (no video of this skill)')
+    p.add_argument('--kept', default=str(KP.KEPT), help='the kept-effects list (default: %(default)s)')
+    p.add_argument('--not-kept', metavar='WHY', help='why this round goes final with no kept entry (two words or more)')
+    p.add_argument('--other-round-fallback', metavar='WHY',
+                   help="why an HDR effect's sidecar may fall back to another round's twin (two words or more)")
     p.add_argument('--apply', action='store_true')
     a = p.parse_args(argv)
+    for flag, v in (('--not-kept', a.not_kept), ('--other-round-fallback', a.other_round_fallback)):
+        if v is not None and len(v.split()) < 2:
+            p.error('%s needs a reason of two words or more' % flag)
     a.source = a.source or str(projects_dir() / 'ASSEMBLER TEST PROJECT')
     a.draft = a.draft or str(projects_dir() / 'REACTOR DRAFT PROJECT')
     try:

@@ -156,6 +156,7 @@ SUITES = [
           extra=ue423_extra('base')),
     Suite('cascade-tsport', 'tools/cascade/tsport/test_tsport.py', extra=tsport_extra),
     Suite('effectjob', 'tools/effectjob/test_effectjob.py'),
+    Suite('effectjob-bd2round', 'tools/effectjob/test_bd2round.py'),
     Suite('fontatlas', 'tools/fontatlas/test_make_atlases.py', modules=('fontTools',), extra=font_extra),
     Suite('gradientmap', 'tools/gradientmap/test_gradientmap.py'),
     Suite('hlslcheck', 'tools/hlslcheck/test_hlslcheck.py'),

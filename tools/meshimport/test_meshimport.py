@@ -68,7 +68,7 @@ class Checks(unittest.TestCase):
 
     def test_vertex_colours_cli_bounds(self):
         # The report's saved_bounds reads the saved model back with the same flag: read as a white-only model, a
-        # coloured one failed the import after it was written ('Invalid vertex colors', TS Geodesic's wire mesh)
+        # coloured one failed the import after it was written ('Invalid vertex colors', a wire mesh)
         glb = write_glb(WORK/'colours-cli.glb', colours=[[1,0,0,1],[0,1,0,0.5],[0,0,1,0]])
         report = m.run(m.parser().parse_args([str(glb),'--out',str(WORK/'colours-cli'),'--size','8','--vertex-colours']))
         self.assertEqual(report['saved_bounds']['min'],report['saved_core_bounds']['min'])

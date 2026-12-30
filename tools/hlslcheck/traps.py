@@ -68,7 +68,7 @@ def check_code(code):
                       'use worldNormal with its depth part x 1/s^2 (ot2port facing_normal)'))
     for ln in code.splitlines():
         if ln.strip().startswith('#'):
-            continue    # a macro over the engine's own $TEX_P$ expansion (Geodesic Shield's `#define texture(s,u) ...`)
+            continue    # a macro over the engine's own $TEX_P$ expansion (one effect's `#define texture(s,u) ...`)
         m = GLSL3.search(ln.split('//', 1)[0])
         if m:
             found.append(('glsl3-call', '%s() is GLSL ES 3.00; the game compiles GLSL ES 1.00 and the material draws flat '

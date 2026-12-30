@@ -24,7 +24,7 @@ namespace Niagara2Efk
 	{
 		static readonly JsonSerializerOptions Json = new JsonSerializerOptions { WriteIndented = true };
 		const int CacheSchema = 2;
-		const int CacheSections = 4;
+		const int CacheSections = 8;
 		// How the runtime plays a curve whose key span is not a multiple of Sampling (a short tail).
 		// 1.80.3 (and 1.70e) spread the short last segment over a full Sampling, then snap to the
 		// last key; 1.80.7 (upstream #1164) plays it at its real length. 1.80.7 is the default:
@@ -101,7 +101,9 @@ namespace Niagara2Efk
 		// One section per reader set (since 2026-12-10, schema 2): the 1.70 and 1.8 builds read the corpus with
 		// different DLLs, and with one Readers key each lint by the other build threw the whole cache away and read the
 		// corpus again (every 1.70/1.8 alternation of a baseline run). Each build keeps its own section; the oldest
-		// beyond CacheSections go (a rebuilt DLL is a new key).
+		// beyond CacheSections go (a rebuilt DLL is a new key). The key is what the DLLs contain (ReaderKey), not where
+		// they lie: until 2026-12-22 it held their paths, and worktrees that reach one build through junctions took a
+		// section each and pushed each other's out (one lint then read all 1967 files again, over 13 minutes).
 		public class CacheSection
 		{
 			public long UsedUtcTicks { get; set; }
@@ -391,6 +393,37 @@ namespace Niagara2Efk
 			}
 			finally { if (File.Exists(temporary)) File.Delete(temporary); }
 		}
+		/// <summary>The cache section of the DLLs that read the corpus, by their contents: the tool and the Effekseer
+		/// core beside it, of this build and of the other one it falls back to.</summary>
+		static string ReaderKey(string other)
+		{
+			string key = "schema" + CacheSchema + ":" + EfkCompat.CoreVersion;
+			foreach (string dll in new[] { OwnDll, other }.Where(p => p != null))
+				foreach (string file in new[] { dll, Path.Combine(Path.GetDirectoryName(dll), "EffekseerCore.dll") }.Where(File.Exists))
+					key += ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(file)));
+			return key;
+		}
+		static Cache LoadCache(string cacheFile)
+		{
+			Cache cache = null;
+			if (File.Exists(cacheFile))
+			{
+				try { cache = JsonSerializer.Deserialize<Cache>(File.ReadAllText(cacheFile)); }
+				catch (Exception e) { Console.Error.WriteLine("lint: ignoring unreadable cache: " + e.Message); }
+			}
+			return cache?.Schema != CacheSchema || cache.Readers == null ? null : cache;
+		}
+		/// <summary>One lint at a time reads the cache again and replaces it. Null when it stays taken: the save then
+		/// goes on without it, and at worst a section is read from the corpus again.</summary>
+		static FileStream LockCache(string cacheFile)
+		{
+			for (int attempt = 0; attempt < 100; attempt++)
+			{
+				try { return new FileStream(cacheFile + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose); }
+				catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { System.Threading.Thread.Sleep(50); }
+			}
+			return null;
+		}
 		static Dictionary<string, string> Corpus(string catalogue, string cacheFile, string outputJson, string other, Report report)
 		{
 			using var document = JsonDocument.Parse(File.ReadAllText(catalogue));
@@ -401,16 +434,8 @@ namespace Niagara2Efk
 			if (paths.Contains(cacheFile, StringComparer.OrdinalIgnoreCase) ||
 				(outputJson != null && paths.Contains(outputJson, StringComparer.OrdinalIgnoreCase)))
 				throw new ArgumentException("JSON/cache output must not overwrite a corpus effect");
-			string readers = "schema" + CacheSchema + ":" + EfkCompat.CoreVersion;
-			foreach (string dll in new[] { OwnDll, other }.Where(p => p != null))
-			{ var info = new FileInfo(dll); readers += ":" + dll + ":" + info.Length + ":" + info.LastWriteTimeUtc.Ticks; }
-			Cache previous = null;
-			if (File.Exists(cacheFile))
-			{
-				try { previous = JsonSerializer.Deserialize<Cache>(File.ReadAllText(cacheFile)); }
-				catch (Exception e) { Console.Error.WriteLine("lint: ignoring unreadable cache: " + e.Message); }
-			}
-			if (previous?.Schema != CacheSchema || previous.Readers == null) previous = new Cache();
+			string readers = ReaderKey(other);
+			Cache previous = LoadCache(cacheFile) ?? new Cache();
 			var section = previous.Readers.TryGetValue(readers, out var kept) && kept?.Files != null ? kept : new CacheSection();
 			var entries = new CacheEntry[paths.Length];
 			int hits = 0, misses = 0;
@@ -419,7 +444,8 @@ namespace Niagara2Efk
 				string path = paths[i]; var info = new FileInfo(path);
 				try
 				{
-					if (info.Exists && section.Files.TryGetValue(path, out var old) && old.Size == info.Length && old.MtimeUtcTicks == info.LastWriteTimeUtc.Ticks)
+					// A read that failed is tried again: it may have been a time-out on a busy machine.
+					if (info.Exists && section.Files.TryGetValue(path, out var old) && old.Error == null && old.Size == info.Length && old.MtimeUtcTicks == info.LastWriteTimeUtc.Ticks)
 					{ entries[i] = old; System.Threading.Interlocked.Increment(ref hits); return; }
 					System.Threading.Interlocked.Increment(ref misses);
 					// Signatures do not depend on the runtime.
@@ -432,11 +458,6 @@ namespace Niagara2Efk
 				catch (Exception e) { entries[i] = new CacheEntry { Size = -1, Error = e.Message }; }
 			});
 			var mine = new CacheSection { UsedUtcTicks = DateTime.UtcNow.Ticks };
-			var cache = new Cache { Schema = CacheSchema };
-			foreach (var other_ in previous.Readers.Where(kv => kv.Key != readers && kv.Value?.Files != null)
-				.OrderByDescending(kv => kv.Value.UsedUtcTicks).Take(CacheSections - 1))
-				cache.Readers[other_.Key] = other_.Value;
-			cache.Readers[readers] = mine;
 			var signatures = new Dictionary<string, string>(StringComparer.Ordinal);
 			for (int i = 0; i < paths.Length; i++)
 			{
@@ -444,7 +465,17 @@ namespace Niagara2Efk
 				if (entry.Error != null) report.UnreadableCorpusFiles.Add(new Effect { File = paths[i], Reader = entry.Reader, Error = entry.Error });
 				foreach (string signature in entry.Signatures) signatures.TryAdd(signature, paths[i]);
 			}
-			SaveJson(cacheFile, cache, cache: true);
+			using (LockCache(cacheFile))
+			{
+				// The file as it is now, not as it was when this lint started: reading a corpus takes minutes, and other
+				// lints saved their sections meanwhile.
+				var cache = new Cache { Schema = CacheSchema };
+				foreach (var section_ in (LoadCache(cacheFile) ?? previous).Readers.Where(kv => kv.Key != readers && kv.Value?.Files != null)
+					.OrderByDescending(kv => kv.Value.UsedUtcTicks).Take(CacheSections - 1))
+					cache.Readers[section_.Key] = section_.Value;
+				cache.Readers[readers] = mine;
+				SaveJson(cacheFile, cache, cache: true);
+			}
 			report.CacheHits = hits; report.CacheMisses = misses;
 			report.CorpusFiles = paths.Length;
 			Console.WriteLine("Corpus: {0} files, {1} signatures, cache {2} hit / {3} miss, {4} unreadable", paths.Length, signatures.Count, hits, misses, report.UnreadableCorpusFiles.Count);

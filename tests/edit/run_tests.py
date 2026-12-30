@@ -9,10 +9,12 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -924,6 +926,65 @@ class Suite:
             contains(result.stderr, "lint: cache not saved")
         require(not list(folder.glob("lint-cache.json.*.tmp")), "temporary cache file left behind")
 
+    def lint_corpus(self):
+        """A folder with a one-effect catalogue, linted once so its cache holds this build's section."""
+        self.counter += 1
+        folder = self.directory / f"lint-cache-{self.counter:03}"
+        folder.mkdir()
+        catalogue = folder / "catalogue.json"
+        catalogue.write_text(json.dumps({"effects": [{"path": str(self.base)}]}), encoding="utf-8")
+        contains(self.tool("lint", self.base, "--catalogue", catalogue).stdout, "cache 0 hit / 1 miss")
+        return catalogue, folder / "lint-cache.json"
+
+    def lint_cache_moved_build(self):
+        """The same build at another path and with other file times (a worktree with a junction or a copy) reads the
+        section it wrote before. With the path in the key, each worktree took a section and pushed another's out."""
+        catalogue, cache = self.lint_corpus()
+        builds = Path(self.dll).parents[2]          # <artifacts>/bin/<project>/release/Niagara2Efk.dll
+        moved = catalogue.parent / "moved" / "bin"
+        for project in ("Niagara2Efk", "Niagara2Efk1803"):
+            if (builds / project / "release").is_dir():
+                shutil.copytree(builds / project / "release", moved / project / "release", copy_function=shutil.copy)
+        dll = moved / Path(self.dll).relative_to(builds)
+        result = self.commands.run(["dotnet", dll, "lint", self.base, "--catalogue", catalogue], 0)
+        contains(result.stdout, "cache 1 hit / 0 miss")
+        sections = json.loads(cache.read_text(encoding="utf-8"))["Readers"]
+        require(len(sections) == 1, "a moved build took a section of its own: %s" % list(sections))
+
+    def lint_cache_kept_meanwhile(self):
+        """A section saved while a lint reads the corpus stays: the lint writes back the file as it is when it saves,
+        not as it was when it started. The save is held at its lock until the other section is in."""
+        catalogue, cache = self.lint_corpus()
+        with open(str(cache) + ".lock", "wb") as held:
+            if os.name != "nt":
+                import fcntl
+                fcntl.flock(held, fcntl.LOCK_EX)
+            lint = subprocess.Popen(["dotnet", str(self.dll), "lint", str(self.base), "--catalogue", str(catalogue)],
+                                    env=self.commands.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(2)
+            require(lint.poll() is None, "lint did not wait for the cache lock")
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            data["Readers"]["another build"] = {"UsedUtcTicks": 1, "Files": {}}
+            cache.write_text(json.dumps(data), encoding="utf-8")
+        out, err = lint.communicate(timeout=120)
+        require(lint.returncode == 0, "lint exit %s: %s" % (lint.returncode, err))
+        contains(out, "cache 1 hit / 0 miss")
+        sections = json.loads(cache.read_text(encoding="utf-8"))["Readers"]
+        require("another build" in sections and len(sections) == 2, "a section saved meanwhile was lost: %s" % list(sections))
+        require(not Path(str(cache) + ".lock").exists(), "lock file left behind")
+
+    def lint_cache_failed_read(self):
+        """A file whose reading failed (a time-out on a busy machine) is read again, not reported unreadable for good."""
+        catalogue, cache = self.lint_corpus()
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        for section in data["Readers"].values():
+            for entry in section["Files"].values():
+                entry.update(Error="lint reader timed out after 60 seconds", Signatures=[])
+        cache.write_text(json.dumps(data), encoding="utf-8")
+        out = self.tool("lint", self.base, "--catalogue", catalogue).stdout
+        contains(out, "cache 0 hit / 1 miss")
+        contains(out, ", 0 unreadable")
+
     def element_limit(self, over):
         """The runtime reads the rendering-node count with a cap of 1024 (Effekseer.Effect.cpp
         elementCountMax) and loads nothing above it. 1025 nodes either way: over, one node draws
@@ -1051,6 +1112,9 @@ class Suite:
         yield "lint_strict_complete_exit_0", self.lint_strict_complete
         yield "lint_incomplete_corpus_noted", self.lint_incomplete_corpus
         yield "lint_cache_held_by_reader", self.lint_cache_held
+        yield "lint_cache_moved_build_same_section", self.lint_cache_moved_build
+        yield "lint_cache_section_saved_meanwhile_kept", self.lint_cache_kept_meanwhile
+        yield "lint_cache_failed_read_tried_again", self.lint_cache_failed_read
         yield "element_limit_1025_rendering_nodes_refused", lambda: self.element_limit(True)
         yield "element_limit_1024_rendering_nodes_pass", lambda: self.element_limit(False)
         yield "depth_offset_past_near_plane_warned", lambda: self.depth_offset(True)

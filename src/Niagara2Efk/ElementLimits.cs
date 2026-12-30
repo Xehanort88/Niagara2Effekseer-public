@@ -108,7 +108,7 @@ namespace Niagara2Efk
 		/// w = 1 - 1.2 z) clips everything nearer than 10.4545 units from the effect along the view axis.
 		/// DepthOffset moves a particle that far toward the camera (EffekseerRendererCommon
 		/// ApplyDepthParameters, no clamp), so from this offset on a particle at the effect is never drawn:
-		/// Geodesic Shield's 11.25 glow (measured: draws at 10.3, gone at 10.6,
+		/// one effect's 11.25 glow (measured: draws at 10.3, gone at 10.6,
 		/// out/edits/depthoffset-audit-20261019).</summary>
 		public const float NearPlane = 10.4545f;
 

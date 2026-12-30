@@ -422,8 +422,45 @@ the installed files, a variant's own effect is looked up at its dest, whatever t
 beside it under its own name. `--only a,b` rebuilds some entries and keeps the others' results (their old lines count
 in the summary too). Before a tool change merges, every `CHANGED` must be one its branch
 predicted: the `tool-change` skill (`.claude/skills/tool-change/`) holds the steps, and its `checks.py` lists the
-suites and extra steps owed by the files a branch touches. Effects with no manifest (hand-edit chains) cannot be
-in the list; build-script installs of other games are not in it yet.
+suites and extra steps owed by the files a branch touches. Build-script installs of other games are not in it yet.
+
+**Chain entries** (since 2026-12-21). A round made by a manifest and then hand steps (a perspective pass, `edit` specs a
+task script wrote, an end frame set by hand) has no manifest that gives its installed files. A kept entry
+`{"name", "chain": <recipe.json>}` replays it: `tools/effectjob/chain.py` runs the recipe's steps in order, each into
+its own folder of the base, and `{<step id>}` in a later step names that folder:
+
+- `effectjob`: a manifest copied in and run, as a manifest entry is;
+- `copy`: a recorded intermediate taken as it is (the start of a chain whose first build cannot be replayed on today's
+  tools: a builder run at an old commit whose later hand steps address its node paths);
+- `edit`: recorded specs re-pointed with `source` at the step before (`replace` re-points other paths into a recorded
+  job folder, `set` adds a key set by hand such as `endFrame`, `append` adds ops), built with `edit` (VERIFY OK
+  required); `sidecar` / `sidecar_set` give the HDR sidecar with the keys the hand rounds changed;
+- `perspective`: `perspective.py` with the recorded arguments (PERSPECTIVE OK required).
+
+The `outputs` are staged under their install dests' names and compared like a manifest entry's stems (variant
+`chain`); without `--against` each is compared with its dest in the recipe's `project`. `chain.py check <recipe>`
+lists missing inputs; `chain.py run <recipe> --out <folder>` replays one alone. A recipe replays the specs and
+materials the task scripts wrote, so it sees a change to a builder, `perspective.py` or `edit`, not one to the
+scripts' own logic. Write it so that a control replay from the recorded round folder gives the installed bytes
+(`out/edits/bd2-kept-20261221/`: skill E r6's control is SAME, its full replay differs only by the merges since). A
+chain that starts with `copy` past the builder (a tail) guards only the steps after it; its entry's `installed`
+text says so.
+
+**Which installed rounds the list covers** (since 2026-12-21). On 2026-12-21 none of the eleven BD2 rounds installed in
+the test project was on the list: their builds were task-folder scripts and hand post-steps, so any builder change
+could alter them unseen. `tools/install/kept.py` counts, per animation, the round it plays (the effect, and for an HDR
+effect the twin and companion its sidecar names) against the files the kept entries compare: a manifest entry's
+install dest per variant and the companion beside it, a chain entry's `outputs`. A round no entry can cover is listed
+with its reason in `kept-exempt.json` beside the kept list (`[{"effects": [<fnmatch patterns>], "reason": "..."}]`).
+
+```bash
+python tools/install/kept.py uncovered --under Edited/BD2        # COVERED / EXEMPT / UNCOVERED per animation; exit 1 on a gap
+python tools/install/kept.py fallbacks                           # HDR sidecars that fall back to another round's twin
+```
+
+`install.py` prints `WARNING: KEPT LIST` after installing a round no entry covers, and `final.py` refuses one unless
+`--not-kept "<reason>"` (README § Installing an effect into a game project). A new round's entry goes into the list
+and main's reference as below (§ After a kept effect changes in the `tool-change` skill).
 
 **Main's reference** (since 2026-12-05). The installed reference is older than main: tool merges since changed kept
 effects, so against it a branch reads main's own changes as `CHANGED` too. Branches used to build a second baseline
@@ -1956,9 +1993,13 @@ in the catalogue marks the curve `pack`; otherwise it is `ours`. Key identity
 includes interpolation and handles, but not node/path names or random offsets.
 Signatures are cached by source path, size and UTC mtime in `lint-cache.json`
 beside the JSON report, or beside the catalogue when no JSON report is given.
-The cache keeps one section per reader set (the running DLL and the other build's, with their sizes and times), so
-the 1.70 and 1.8 builds no longer discard each other's cache; a rebuilt DLL starts a new section, and the four most
-recently used are kept (since 2026-12-10). Each effect loads in a fresh
+The cache keeps one section per reader set (the running build and the other one, by the sha256 of `Niagara2Efk.dll` and
+`EffekseerCore.dll`), so the 1.70 and 1.8 builds do not discard each other's cache, and worktrees that reach one build
+through junctions share its section; a DLL rebuilt from changed code starts a new one, and the eight most recently used
+are kept. A lint reads the file again under `lint-cache.json.lock` just before it saves, so sections saved while it
+read the corpus stay, and a file whose last read failed is read again. Until 2026-12-22 the key held the DLLs' paths:
+parallel worktrees pushed each other's sections out, and one lint then read all 1967 library files again (over 13
+minutes). Each effect loads in a fresh
 worker process; an unreadable file is retried with the other build when that
 DLL is available in the regular or `--artifacts-path` build layout. Build both
 versions first to enable that fallback. Unreadable files are listed, not fatal.
@@ -2351,6 +2392,12 @@ A sky that stays emptier than the game's because the round is smaller still read
 it once the user has seen it: m10 (glow and rays raised) matches the sky from 0.8 to 2.7 s where m9 is 0.64-0.79 x, and both
 fall short from 2.8 to 3.4 s (0.5-0.7 x), where the game's dust fills the top of the screen and ours keeps the round's size.
 
+`final.py` also refuses a round the kept-effects baseline does not compare: every animation's round (effect, twin,
+companion) must be covered by a kept entry or exempt in `kept-exempt.json` (`kept.py`), else `--not-kept "<reason>"`
+(on record in `finals.jsonl`); `--kept` names another list. It refuses an HDR sidecar that falls back to another round's
+twin unless `--other-round-fallback "<reason>"` (§ Installing an effect into a game project). Neither applies to a
+round already in both places.
+
 A look file names each effect by its sha256, so a rebuilt effect needs new checks. `final.py` refuses a round whose file
 lacks one; `--look-accepted "<words>"` takes a CUT or FAIL the user has seen and wants, `--no-footage "<why>"` a skill
 without a video. Checked on known rounds (2026-12-19): Skill F2 at scale 148 and skill F at 182 read CUT, at 100 and 150 OK;
@@ -2397,6 +2444,19 @@ python tools/install/bakedscale.py rescale <effect>.efkefc --scale 150 --name <s
 
 `rescale` writes an `edit` spec for one file (do the twin and companion too). It moves sizes only, not a mip bias or pixel
 spacing fitted at the old size. Tests: `python tools/install/test_bakedscale.py --work out/tests/install-bakedscale`.
+
+**An HDR fallback from another round is refused (since 2026-12-21).** skill C r13 to r15 fell back to r12's graded
+twin, so with HDR off (or float render targets refused) the game played r12, which has none of their changes. A round
+token is a name part, split at `-`, that holds a digit (`r15`, `m9`, `g1026c2`). `install.py` refuses (exit 2) a
+sidecar whose `fallback` holds a token the HDR effect's name lacks; a twin named without a round (`X-graded`) passes,
+and so does one with fewer tokens (`Glow1-r6sh` for `Glow1-r6sh-t15-hdr`, a tilt added to the HDR effect only).
+`--other-round-fallback "<reason>"` installs one that is meant. `python tools/install/kept.py fallbacks` lists the
+installed ones.
+
+**The kept list (since 2026-12-21).** After installing, `install.py` says whether a kept entry covers the round
+(§ Kept-effects baseline, "Which installed rounds the list covers"): `WARNING: KEPT LIST: no kept entry covers ...`
+when none does, `kept list: not covered, exempt: <reason>` for an exempt round. `--kept` names another list. It
+warns and never refuses: a round is installed before its entry can compare it.
 
 **Resources against the folder they go into (since 2026-12-06).** The resource copier never overwrites a different
 file of the same name: it saves this build's as `<stem>_<6 hex><ext>`. Before anything reaches the project, the
@@ -2465,8 +2525,7 @@ the backup they go as `<export>/<game>/<folder>/`, effects directly and resource
 README.txt of file, test id and draft id (a README.txt it did not write is left alone). A file already there that
 differs (another round of the same name) is refused, as is an HDR effect in a project without
 `js/reactor_hdr_overlay.js`. Every copy is read back against the source; a failure removes what the run made, and
-each run that writes is recorded in `out/final/finals.jsonl`. Before 2026-12-08 each session made the F: copy with
-its own script, and none reached the draft project.
+each run that writes is recorded in `out/final/finals.jsonl`.
 
 **No empty frames: an effect ends right after its last drawn frame.** An installed effect should not draw nothing
 for a stretch at its end (or begin with frames where nothing is drawn), and its `endFrame` should be that end, not a
@@ -2725,6 +2784,9 @@ and tonemap cbuffers. `--ot2port-bloom-setting standard|holy-light|high-threshol
 of them stops the build before it starts. `--ot2port-hdr-radius R` sets
 `bloom.radiusScale` (default 2.4): the effect's size on RPG Reactor's view over its size on the game's.
 `bloom.downsample` is `"high"` (OT2 averages before its threshold; § HDR effect overlay).
+`--ot2port-hdr-bloom-threshold T` sets `bloom.threshold` (default the setting's own; since 2026-12-22): a fitted value
+for an effect played smaller than in the game, whose sparks average below the game's threshold (skill H at scale
+55 instead of 75: 15 for 20). The sidecar's note names both.
 `--ot2port-hdr-bloom I` sets `bloom.intensity` (default 1, the game's; one beam skill needed 0.5 against eight
 captures and the footage, so measure it per effect). **The grade ends in the display the user sees** (since
 2026-11-12): a capture's stored final image is not what the game shows on screen or in recorded footage, which is
