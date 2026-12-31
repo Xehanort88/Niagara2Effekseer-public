@@ -64,6 +64,7 @@ import efktool  # noqa: E402
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.append(str(Path(__file__).resolve().parent))   # bakedscale, when imported from elsewhere
 import bakedscale  # noqa: E402
+import pushscale  # noqa: E402
 import kept as KP  # noqa: E402
 
 
@@ -280,6 +281,19 @@ def check_baked_scale(effects, played, reason):
          'the new one; bring them to it with `python tools/install/bakedscale.py rescale <effect.efkefc> --scale <new> '
          '--name <stem> --out <spec.edit.json>` (twin and companion too) and install that spec. If the size is meant, pass '
          '--baked-scale-ok "<reason>".' % '\n'.join(wrong), 2)
+
+
+def warn_push_scale(effects, played):
+    """After step 2d: a WARNING for pushes that play at another strength at this scale (pushscale.py), never a refusal."""
+    for label, f in effects:
+        try:
+            found = pushscale.read(f)
+        except pushscale.ERRORS:
+            continue                    # step 2d said so
+        for who, scale in played:
+            line = pushscale.mismatch(found, scale)
+            if line:
+                print('  WARNING: %s, %s: %s' % (label, who, line))
 
 
 def add_animation(anim_path, effect_name, name, replace, display_type=None, offsets=None):
@@ -596,6 +610,7 @@ def main():
     print('  %d resource file(s): %d new, %d already in the project' % (len(rels), len(new), len(rels) - len(new)))
     check_baked_scale([(leaf, staged)] + partners, played_scales(anim_path, dest, a.id, a.scale, a.no_animation),
                       a.baked_scale_ok)
+    warn_push_scale([(leaf, staged)] + partners, played_scales(anim_path, dest, a.id, a.scale, a.no_animation))
 
     # 3 and 4 as one: a failure from here on leaves the project as it was (ProjectWrite)
     print('3. install into ' + str(target))

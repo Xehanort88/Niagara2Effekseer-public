@@ -2445,6 +2445,23 @@ python tools/install/bakedscale.py rescale <effect>.efkefc --scale 150 --name <s
 `rescale` writes an `edit` spec for one file (do the twin and companion too). It moves sizes only, not a mip bias or pixel
 spacing fitted at the old size. Tests: `python tools/install/test_bakedscale.py --work out/tests/install-bakedscale`.
 
+**Pushes that ignore the animation scale (since 2026-12-31).** An Effekseer Gravity field is added to a particle's place in
+the world after the effect's scale, so at 348 a push plays at 29 % of the strength written while speeds, sizes and PVA
+accelerations grow with the scale. The builders write the source's strength and do not know the scale: one effect's dots
+(150) and another's smoke and stars (348) rose too little. `install.py` prints a `PUSH SCALE` WARNING for the
+effect, its twin and its companion, never a refusal: the file does not say whether its values were already written for the
+scale, and an effect tuned by eye is right as it is. `rescale` writes an `edit` spec with each Gravity value x scale / 100
+(once, on values written for scale 100; the twin and companion too); where the node has no Drag the push can instead be a
+`LocationValues/PVA/Acceleration`. The values come from the file's own editor data, because `dump` rounds the vector to
+three decimals. On 2026-12-31 34 of the 108 animations installed away from scale 100 held such a push, 28 of them OT2.
+
+```bash
+python tools/install/pushscale.py check --project "../ASSEMBLER TEST PROJECT" [--ids 2075,2076]
+python tools/install/pushscale.py rescale <effect>.efkefc --scale 348 --name <stem> --out <spec>.edit.json
+```
+
+Its tests are in `test_bakedscale.py`.
+
 **An HDR fallback from another round is refused (since 2026-12-21).** skill C r13 to r15 fell back to r12's graded
 twin, so with HDR off (or float render targets refused) the game played r12, which has none of their changes. A round
 token is a name part, split at `-`, that holds a digit (`r15`, `m9`, `g1026c2`). `install.py` refuses (exit 2) a
