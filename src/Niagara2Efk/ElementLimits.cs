@@ -104,13 +104,15 @@ namespace Niagara2Efk
 			return false;
 		}
 
-		/// <summary>RPGReactor's battle camera (js/reactor_sprites.js Sprite_Animation: view z -10, projection
-		/// w = 1 - 1.2 z) clips everything nearer than 10.4545 units from the effect along the view axis.
+		/// <summary>RPGReactor's battle camera (js/reactor_battle_data.js effekseerProjection: view z -10, projection
+		/// w = 1 - p z, p = 4096 / screen height) clips everything nearer than 10 + 1 / (1 + p) units from the effect
+		/// along the view axis: 10.1495 on a 720 px screen (10.132 at 624, 10.163 at 800, 10.209 at 1080). In battle at
+		/// 720 a sprite at 10.147 draws and one at 10.151 does not (out/edits/efk-depth-20261231). Until engine 0.99.1
+		/// (2026-10-23) p was 1.2 and the plane 10.4545. tests/edit holds the number to the engine's matrix.
 		/// DepthOffset moves a particle that far toward the camera (EffekseerRendererCommon
 		/// ApplyDepthParameters, no clamp), so from this offset on a particle at the effect is never drawn:
-		/// one effect's 11.25 glow (measured: draws at 10.3, gone at 10.6,
-		/// out/edits/depthoffset-audit-20261019).</summary>
-		public const float NearPlane = 10.4545f;
+		/// one effect's 11.25 glow.</summary>
+		public const float NearPlane = 10.1495f;
 
 		public class DepthNode
 		{

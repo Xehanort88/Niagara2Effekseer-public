@@ -7,6 +7,7 @@ All build outputs, NuGet/CLI caches, temporary files and transcripts live in
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -1009,17 +1010,35 @@ class Suite:
                 f"LimitFindings/Complete {data['LimitFindings']}/{data['Complete']}")
 
     def depth_offset(self, far):
-        """RPGReactor's battle camera sits 10.83 units from the effect with its near plane at 10.4545; a DepthOffset
-        of that or more moves the particle past it and it never draws. edit warns, lint prints DEPTH (a warning: the
-        exit status stays 0); just under the plane neither speaks."""
-        value = 10.46 if far else 10.44
+        """RPGReactor's battle camera sits 10.176 units from the effect with its near plane at 10.1495 (720 px screen);
+        a DepthOffset of that or more moves the particle past it and it never draws. edit warns, lint prints DEPTH (a
+        warning: the exit status stays 0); just under the plane neither speaks. 10.25 drew no warning while the limit
+        was the older engine's 10.4545."""
+        value = 10.25 if far else 10.125          # exact as floats: lint prints every digit
         out = self.edit(self.spec({"node": "0", "set": {"DepthValues/DepthOffset": value}}))
-        warning = f"DepthOffset {value} >= 10.4545"
+        warning = f"DepthOffset {value} >= 10.1495"
         require(("WARNING: node 0" in self.edit_stdout and warning in self.edit_stdout) == far,
                 f"edit DepthOffset warning {'missing' if far else 'unexpected'}: {self.edit_stdout[-300:]}")
         result = self.tool("lint", out, "--strict", code=0)
         require(("DEPTH node 0" in result.stdout and warning in result.stdout) == far,
                 f"lint DEPTH line {'missing' if far else 'unexpected'}: {result.stdout[-300:]}")
+
+    def near_plane(self):
+        """The limit is the engine's own near plane, 10 + 1 / (1 + p) with p = 4096 / 720. The engine changed p on
+        2026-10-23 and the limit stayed wrong until 2026-12-31, so where a project stands beside the repository its
+        matrix is read too: a new p fails here."""
+        frame = 4096
+        engine = next((p / "ASSEMBLER TEST PROJECT/js/reactor_battle_data.js" for p in ROOT.parents
+                       if (p / "ASSEMBLER TEST PROJECT/js/reactor_battle_data.js").is_file()), None)
+        if engine:
+            text = engine.read_text(encoding="utf-8")
+            found = re.search(r"EFFEKSEER_FRAME = (\d+)", text)
+            require(found and re.search(r"0, 0, -?1, -\(frame / screen\),\s*0, 0, 0, 1\s", text),
+                    f"{engine}: effekseerProjection is not the matrix this limit was worked out from")
+            frame = int(found.group(1))
+        source = (ROOT / "src/Niagara2Efk/ElementLimits.cs").read_text(encoding="utf-8")
+        limit = float(re.search(r"NearPlane = ([\d.]+)f", source).group(1))
+        require(abs(limit - (10 + 1 / (1 + frame / 720))) < 1e-4, f"NearPlane {limit}, engine frame {frame}")
 
     def unchanged(self):
         for source, data in self.sources.items():
@@ -1119,6 +1138,7 @@ class Suite:
         yield "element_limit_1024_rendering_nodes_pass", lambda: self.element_limit(False)
         yield "depth_offset_past_near_plane_warned", lambda: self.depth_offset(True)
         yield "depth_offset_under_near_plane_quiet", lambda: self.depth_offset(False)
+        yield "near_plane_is_the_engines", self.near_plane
         yield "source_fixtures_unchanged", self.unchanged
         yield "material_uniforms_float1_to_float4_textures_and_copy", self.material_values
         for bad in ('name', 'width', 'kind', 'missing_texture', 'nonfinite', 'not_file'):

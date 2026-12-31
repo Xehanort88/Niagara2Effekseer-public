@@ -2038,7 +2038,7 @@ incomplete and `--strict` exits 3. `edit` takes the same counts after VERIFY and
 `WARNING: rendering nodes 1025 > 1024: the runtime will not load this effect`; it still writes
 the file and exits 0, so a spec that adds nodes can be checked before trimming.
 
-A drawn node whose `DepthValues/DepthOffset` is 10.4545 or more gets a `DEPTH node <path> (<name>)` line and
+A drawn node whose `DepthValues/DepthOffset` is 10.1495 or more gets a `DEPTH node <path> (<name>)` line and
 `LINT DEPTH:` at the end (`Effects[].DepthOffsets`, `DepthFindings` in the JSON), and `edit` a matching `WARNING`:
 that offset carries a particle at the effect past RPGReactor's battle-camera near plane, so it never draws (README §
 Building a Cascade effect, `--source-camera-distance`). It does not change the exit status.
@@ -2582,8 +2582,8 @@ Effekseer newer than 1.70`).
 ## Perspective pass for a finished round
 
 `tools/effectjob/perspective.py` (2026-11-30) redraws a finished, installed round with the source game's perspective,
-as one step after the round is done. RPG Reactor draws a battle effect from a camera 10.83 units in front of it, on its
-axis, with a ~100 degree vertical view; the games film from 20-50 m with a narrow lens. An effect wider than the
+as one step after the round is done. RPG Reactor draws a battle effect from a camera 10.18 units in front of it, on its
+axis, with a 90 degree vertical view; the games film from 20-50 m with a narrow lens. An effect wider than the
 camera's distance puts the camera inside it. BD2 skill A's rock ring is ~27 units across at 0.0225 units per cm, so
 our installs looked down into the ring and onto its molten floor, which the game never shows. A manifest build gets the
 cure from `install.depth_scale` (§ Effect manifest and ledger); the BD2 rounds since skill A r3 were built with none.
