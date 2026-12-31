@@ -174,6 +174,7 @@ SUITES = [
     Suite('capture-intake', '.claude/skills/capture-intake/test_intake.py', work=False),
     Suite('tool-change', '.claude/skills/tool-change/test_checks.py', work=False),
     Suite('new-round', '.claude/skills/new-round/test_round.py', work=False),
+    Suite('flat-to-3d', '.claude/skills/flat-to-3d/test_flat3d.py', work=False, modules=('numpy', 'PIL')),
     Suite('meshimport', 'tools/meshimport/test_meshimport.py'),
     Suite('niagara', 'tools/niagara/test_niagara.py', work=False),
     Suite('portable', 'tools/test_portable.py'),
