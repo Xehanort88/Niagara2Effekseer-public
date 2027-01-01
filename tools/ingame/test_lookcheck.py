@@ -53,8 +53,9 @@ def cut_at(net, col):
     return n
 
 
-def write_cast(work, tag, frames, target=(412, 416), squares=True, status='ok', png=False):
-    """frames: {n: net light}; the rest are the plain backdrop. target: game px of a 1280 x 720 screen."""
+def write_cast(work, tag, frames, target=(412, 416), squares=True, status='ok', png=False, slid=None):
+    """frames: {n: net light}; the rest are the plain backdrop. target: game px of a 1280 x 720 screen. slid: the square's
+    centre where the engine slid it; such a record names the target's own place too, unless target is None."""
     cap = work / 'cap' / tag / 'capture-1'
     cap.mkdir(parents=True, exist_ok=True)
     last = max(frames) + 1
@@ -68,7 +69,10 @@ def write_cast(work, tag, frames, target=(412, 416), squares=True, status='ok', 
             (cap / ('f%03d.rgba' % n)).write_bytes(np.dstack([a, np.full((H, W), 255, np.uint8)]).tobytes())
     c = {'frames': last, 'ended': True, 'size': [W, H], 'step': 1}
     if squares:
-        c.update(drawSquares=[{'x': target[0], 'y': target[1], 'half': 720}], screen=[1280, 720])
+        q = {'x': (slid or target)[0], 'y': (slid or target)[1], 'half': 720}
+        if slid and target:
+            q['target'] = {'x': target[0], 'y': target[1]}
+        c.update(drawSquares=[q], screen=[1280, 720])
     (cap.parent / 'results.jsonl').write_text(json.dumps({'tag': tag, 'status': status, 'capture': c}) + '\n', encoding='utf-8')
 
 
@@ -177,6 +181,103 @@ def lag_tests():
     check('clock: a frozen stretch holds no moment', [L.video_second(c, t) for t in (0.5, 1.5, 2.5)] == [9.5, None, 12.5])
 
 
+def place_tests():
+    rec = lambda *q: {'tag': 'S1-x', 'capture': {'size': [640, 360], 'screen': [1280, 720], 'drawSquares': list(q)}}
+
+    def place(*q):
+        try:
+            return L.target_place(rec(*q))
+        except L.Refused as e:
+            return str(e)
+    sq = lambda x, **kw: dict({'x': x, 'y': 416, 'half': 720}, **kw)
+    check("place: a slid square's target is read at its own place", place(sq(560, target={'x': 340, 'y': 416})) == (170, 208))
+    check('place: an older record at the target is read as before', place(sq(340)) == (170, 208))
+    check('place: a square at the end of its slide without a target is refused', 'ours.origin' in place(sq(560)) and 'ours.origin' in place(sq(720)), place(sq(560)))
+    check('place: two targets are refused', '2 targets' in place(sq(340), sq(400)))
+    check("place: the edge test keeps the square's own columns", L.squares(rec(sq(560, target={'x': 340, 'y': 416}))) == [(280, 208, 360)])
+
+
+def texture():
+    """A scene with something to shift: blocks of light and dark, 760 x 360."""
+    n = np.random.default_rng(3).uniform(20, 120, (30, 64))
+    return np.repeat(np.repeat(n, 12, 0), 12, 1)[:, :760]
+
+
+def pan_tests():
+    t, rng, m = texture(), np.random.default_rng(4), np.ones((H, W), bool)
+    view = lambda x: np.repeat(t[:, int(x):int(x) + W, None], 3, 2).astype(np.float32)
+    secs = np.arange(8) / 30
+    move = lambda fs, mask=m: L.camera_move(fs, secs, mask)
+    said = move([view(x) for x in (0, 12, 24, 36, 48, 48, 48, 48)])
+    check('pan: a camera that swings and then stands is found, with its last move', said and '12 px' in said and '0.13 s' in said, said)
+    said = move([view(x) for x in range(0, 16, 2)])
+    check('pan: a slow drift is found from first to last', said and '14 px' in said, said)
+    check('pan: a still scene passes', move([view(20)] * 8) is None)
+    check('pan: 2 px of camera shake pass', move([view(20 + 2 * (i % 2)) for i in range(8)]) is None)
+
+    def with_(f):
+        return [f(i, view(20).copy()) for i in range(8)]
+
+    def snow(i, a):
+        for _ in range(900):
+            y, x = rng.integers(0, H - 4), rng.integers(0, W - 4)
+            a[y:y + 3, x:x + 3] = 235
+        return a
+
+    def enemy(i, a):
+        x = 200 + 10 * i
+        a[120:220, x:x + 70] = 200
+        return a
+    check('pan: snow passes', move(with_(snow)) is None, move(with_(snow)))
+    check('pan: an enemy that walks passes', move(with_(enemy)) is None, move(with_(enemy)))
+    check('pan: a glow that swells passes', move(with_(lambda i, a: a + 20 * i)) is None)
+    half = m.copy()
+    half[:, :400] = False
+    left = [np.concatenate([view(12 * i)[:, :390], view(20)[:, 390:]], 1) for i in range(8)]
+    check('pan: what moves inside an ignored box does not count', move(left, half) is None and move(left) is not None)
+
+
+def steady_tests():
+    t = texture()
+    def view(x, lit=1.0):                                            # the scene moved by x px, below a pixel too
+        i = int(np.floor(x)); f = x - i
+        return np.repeat((lit * (t[:, i:i + W] * (1 - f) + t[:, i + 1:i + 1 + W] * f))[:, :, None], 3, 2).astype(np.float32)
+    dx, dy, clear = L.phase_shift(view(40)[90:150, 0:135, 0], view(46)[90:150, 0:135, 0])
+    check('steady: a shift is read, at the edge of the picture too', abs(dx + 6) < 0.2 and abs(dy) < 0.2 and clear > L.CLEAR, (dx, dy, clear))
+    dx = L.phase_shift(view(40)[90:150, 0:135, 0], view(43.5, 0.5)[90:150, 0:135, 0])[0]
+    check('steady: half a pixel, and through a change of light', abs(dx + 3.5) < 0.3, dx)
+    x_at = lambda s: 50 + 8 * np.sin(s * 2.5)
+    g = {'video': 'v.mp4', 'empty': [0.0, 0.5], 'steady': {'area': [0, 90, 135, 150]}}
+    rd = lambda s: view(x_at(s)) + (200 if 1.0 < s < 1.15 else 0)    # a flash on the way
+    secs = list(np.arange(0, 2.5, 0.1))
+    move, said = L.sway(rd, g, secs)
+    left = [np.abs(L.moved(rd(s), *move[int(round(s * 60))]) - view(x_at(0.25)))[:, 20:-20].mean() for s in secs if not 1 < s < 1.15]
+    raw = [np.abs(rd(s) - view(x_at(0.25)))[:, 20:-20].mean() for s in secs if not 1 < s < 1.15]
+    check('steady: a swaying video stands still after it', max(left) < 0.25 * max(raw), (max(left), max(raw), said))
+    half = L.sway(rd, dict(g, steady={'area': [0, 90, 135, 150], 'share': 0.5}), secs)[0]
+    check('steady: share takes out that part of it', abs(half[60][0] - 0.5 * move[60][0]) < 1e-6)
+    rng = np.random.default_rng(8)
+
+    def why(f, **kw):
+        try:
+            return L.sway(f, dict(g, **kw), secs)[1]
+        except L.Refused as e:
+            return str(e)
+    check('steady: a flat area is refused', 'texture' in why(lambda s: np.full((H, W, 3), 40, np.float32)))
+    cover = lambda s: view(50) if s < 0.5 else view(rng.uniform(0, 110))
+    check('steady: an area the effect covers is refused', 'cannot be followed' in why(cover), why(cover))
+    full = np.ones((H, W), bool)
+    check('steady: a camera that stands elsewhere at a moment is found', 10 < L.stands_off(view(50), view(62), full) < 14)
+    check('steady: ... one 50 px off too', 48 < L.stands_off(view(20), view(70), full) < 52)
+    check('steady: ... not one that stands where it stood', L.stands_off(view(50), view(50) + 30, full) == 0)
+    menu = view(62)
+    menu[:120, 200:440] = view(50)[:120, 200:440]
+    check('steady: ... menus that stay put do not hide it', L.stands_off(view(50), menu, full) > 10)
+    fire = view(50)
+    fire[100:260, 200:440] = rng.uniform(0, 255, (160, 240, 1))
+    check('steady: ... an effect over a still scene is not one', L.stands_off(view(50), fire, full) == 0)
+
+
 def footage_tests(work):
     """A synthetic game video: a pillar at (200, 200) that swells and fades; ours at (206, 208), half the size."""
     lum = lambda t: 0.35 * np.exp(-((t - 0.6) / 0.25) ** 2)
@@ -216,6 +317,41 @@ def footage_tests(work):
     check('footage: 1.8 x the width fails on width', code == 1 and 'OFF: width' in out and 'OFF: height' not in out, out)
     code, out = run('late')
     check('footage: a clock past the search limit is said, not hidden', 'search limit' in out, out)
+    # the square slid to 560 while the effect stands at 412: read at its own place, the same casts pass
+    for s in range(6):
+        src = work / 'ours/cap' / ('S%d-good' % s)
+        for k, t in (('slid', [412, 416]), ('blind', None)):
+            d = work / 'ours/cap' / ('S%d-%s' % (s, k))
+            shutil.copytree(src, d)
+            q = json.loads((d / 'results.jsonl').read_text(encoding='utf-8'))
+            q['capture']['drawSquares'][0].update({'x': 560}, **({'target': {'x': t[0], 'y': t[1]}} if t else {}))
+            (d / 'results.jsonl').write_text(json.dumps(q) + '\n', encoding='utf-8')
+    plain, slid = run('good')[1], run('slid')
+    tail = lambda out: [v for v in out.splitlines() if not v.startswith('  ours ')]
+    check('footage: a slid square does not move our origin', slid[0] == 0 and tail(slid[1].replace('slid', 'good')) == tail(plain), slid[1])
+    code, out = run('blind')
+    check('footage: a slid square without the target is refused', code == 2 and 'ours.origin' in out, out)
+    ours = lambda k: {'work': str(work / 'ours'), 'tags': 'S*-' + k, 'frame0': -4, 'origin': [206, 208]}
+    check('footage: ... and read when the origin is given', run('blind', ours=ours('blind'))[0] == 0)
+    tex, pan = np.repeat(texture()[:, :, None], 3, 2), work / 'pan'
+    pan.mkdir()
+    for n in range(100):                                             # the camera swings for 0.33 s, then the same pillar
+        x, g = max(0, 100 - 5 * n), glow(200, 130, 30, 40, lum((n + 3) / 60 - 0.4) if n > 20 else 0)[..., None]
+        b = tex[:, x:x + W] / 255
+        Image.fromarray((255 * (b + (1 - b) * g)).astype(np.uint8)).save(pan / ('%03d.png' % n))
+    mp4p = work / 'pan.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-framerate', '60', '-i', str(pan / '%03d.png'), '-crf', '8', '-pix_fmt', 'yuv420p', str(mp4p)], check=True)
+    vid = lambda e: [{'video': str(mp4p), 'clock': [[0.34, 9, 0.4]], 'empty': e, 'origin': [200, 200]}]
+    code, out = run('good', game=vid([0.0, 0.34]))
+    check('footage: an empty stretch with a moving camera is refused', code == 2 and 'camera moves' in out and '10 px' in out, out)
+    code, out = run('good', game=[dict(vid([0.0, 0.34])[0], steady={'area': [420, 20, 620, 200]})])
+    check('footage: ... and judged once steadied', code in (0, 1) and 'steadied, the backdrop moved' in out and 'FOOTAGE good:' in out, out)
+    code, out = run('good', game=vid([0.2, 0.23]))
+    check('footage: a camera that moved on after a still stretch is warned of', 'the camera stands elsewhere' in out, out)
+    code, out = run('good', game=vid([0.34, 0.37]))
+    check('footage: our place and where it is from are printed', "an older capture, its square stands on the target" in out, out)
+    check('footage: a still camera is not warned of', 'stands elsewhere' not in out, out)
+    check('footage: the same video against its still stretch is judged', code in (0, 1) and 'FOOTAGE good:' in out, out)
     # the sky: our picture above the box against the same rows of the video; the pillar alone leaves both dark
     code, out = run('good')
     check('footage: a smaller round reads the sky, dark on both sides is no fault', 'the top 133 rows' in out and 'SKY OFF' not in out, out)
@@ -246,6 +382,9 @@ def main():
     edge_tests(work)
     judge_tests()
     lag_tests()
+    place_tests()
+    pan_tests()
+    steady_tests()
     if shutil.which('ffmpeg'):
         footage_tests(work / 'f')
     else:

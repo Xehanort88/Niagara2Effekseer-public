@@ -149,7 +149,10 @@ def test_traps(check):
                        ('$F4$ c = texture(efk_t2, uv);', ['glsl3-call']),
                        ('#ifdef TEX2D\ntx0 = TEX2D(efk_t2, GetUV(r2.xy), -0.76);\n#endif', []),
                        ('#define texture(s,u) texture(s,u,-100.0)\ngdOx = $TEX_P3$uv$TEX_S3$.x;\n#undef texture', []),
-                       ('$F1$ mytexture = 1.0; // texture(a, b) in a comment', [])):
+                       ('$F1$ mytexture = 1.0; // texture(a, b) in a comment', []),
+                       # 2026-12-31: bit-pattern calls (one effect's floor glow, refused only by the game's compiler)
+                       ('r4.w = (-(float(0.0 < asint(0.0))));', ['bit-cast']), ('$F1$ a = asfloat(r0.x);', ['bit-cast']),
+                       ('$F1$ a = floatBitsToInt(r0.x);', ['bit-cast']), ('r4.w = 0.0;', []), ('$F1$ casint = 1.0;', [])):
         check('trap: %r -> %s' % (code.replace('\n', ' / '), want or 'none'), kinds(code) == want, kinds(code))
 
 

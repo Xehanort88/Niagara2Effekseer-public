@@ -188,6 +188,24 @@ test('seed_plays_sets_and_keeps_the_seed', () => {
   assert.deepStrictEqual(seen, [23, 23, 23]);
   assert.deepStrictEqual({ ...rec }, { value: 23, plays: 2 });
 });
+test('draw_squares_are_where_the_engine_puts_them', () => {
+  // Engine 20270101.1 slides the square over the screen for every effect; lookcheck.py edge kept testing the target's column
+  const src = fs.readFileSync(path.join(__dirname, 'page.js'), 'utf8').replace(/\r\n/g, '\n');
+  const fn = src.slice(src.indexOf('  function drawSquares('), src.indexOf('  async function capture('));
+  const anim = {}, squares = (rect, canvas) => {
+    class Sprite_Animation { effekseerScreenPosition() { return { x: 340, y: 354 }; } }
+    Sprite_Animation.effekseerViewportSide = (h) => 2 * h;
+    if (rect) Sprite_Animation.prototype.effekseerViewportRect = () => rect;
+    const s = new Sprite_Animation(); s._animation = anim; s._targets = [{}];
+    const Graphics = { width: 1280, height: 720, _effekseerCanvas: canvas };
+    return JSON.parse(JSON.stringify(require('vm').runInNewContext(fn + '; drawSquares({}, ss, anim);', { Sprite_Animation, Graphics, ss: { _animationSprites: [s] }, anim })));
+  };
+  const full = { width: 1280, height: 720 }, target = { x: 340, y: 354 };   // the effect's own place, slid or not
+  assert.deepStrictEqual(squares({ x: -380, y: -354, side: 1440 }, full), [{ x: 340, y: 354, half: 720, target }]);   // on the target
+  assert.deepStrictEqual(squares({ x: -160, y: -354, side: 1440 }, full), [{ x: 560, y: 354, half: 720, target }]);   // slid
+  assert.deepStrictEqual(squares({ x: -320, y: -708, side: 2880 }, { width: 2560, height: 1440 }), [{ x: 560, y: 354, half: 720, target }]);
+  assert.deepStrictEqual(squares(null, full), [{ x: 340, y: 354, half: 720, target }]);                               // an older engine
+});
 test('verdict_seed_not_applied_fails', () => {
   assert.strictEqual(verdict({ ...okCap(), seedRequested: 11, seed: { value: 11, plays: 2 } }).status, 'ok');
   assert.match(verdict({ ...okCap(), seedRequested: 11, seed: { value: 11, plays: 0 } }).failures.join(), /--seed 11: no Effekseer play was seeded/);

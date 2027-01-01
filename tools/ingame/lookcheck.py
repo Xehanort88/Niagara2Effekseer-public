@@ -26,11 +26,20 @@ showed 2-3.5 x too bright (2026-12-19). The config:
                A video that a capture froze gets one stretch before and one after; a moment in no stretch is not
                compared with that video;
   game.empty   [from, to]: video seconds with the scene and no effect. The brightest value each point takes there is
-               the backdrop, or enemies that sway read as light;
+               the backdrop, or enemies that sway read as light. The camera must stand still in it, or that value is a
+               smear of the whole scene, taken off the game's light only: one skill read a third too bright
+               against a pan (2027-01-01). A stretch whose picture shifts 6 px or more is refused. A camera that stood
+               still there and stands elsewhere when the effect plays does the same: WARNED per moment, up to 64 px;
+  game.steady  {"area": [x0, y0, x1, y1], "share": 1}: for a video whose camera never stands still (2026-11-14).
+               Every frame is moved so the backdrop inside `area`, px of 640 x 360, textured and away from the effect,
+               lies where it does in the middle of `empty`. `share`: how far the backdrop behind the effect moves for
+               1 px of it (depth; 0.87 in one video). Only a shift is taken out, no zoom; what is left is refused or warned as
+               above, and an area that cannot be followed is refused;
   origin       the effect's point on the ground, px of a 640 x 360 picture. Take it from a capture of the same cast when
                there is one (the measure's origin.screen x 640, 360): set by eye it was 13-17 rows off in both
-               videos, and shafts that halve every 20 rows read 1.6 x too bright. ours: from drawSquares when null,
-               which is the ground only with Align Bottom on;  ignore: boxes holding menus,
+               videos, and shafts that halve every 20 rows read 1.6 x too bright. ours: the target's place the capture records
+               when null (printed; a square the engine slid is refused, older captures hold the target itself), which is the
+               ground only with Align Bottom on;  ignore: boxes holding menus,
                numbers, and enemies the spell lights up;
   game.size    (default 1) when a video shows the scene at another zoom than the first;
   ours.frame0  capture frame = effect second x 60 + frame0;  size: our px per game px (install scale / game scale);
@@ -77,6 +86,8 @@ HALO, CHOP = 4.0, 20.0                  # steps of 255 at the square's edge; m6 
 TOL = {'light': 1.35, 'width': 1.25, 'height': 1.25}
 FLOOR = 0.05                            # net light under this is snow, video noise or a moving backdrop
 W, H = 640, 360
+CLEAR = 8                               # a phase correlation's peak over its spread, below which a reading is dropped
+PAN, PAN_FIT = 6, 1.5                   # px of 640 the empty scene may not shift; how much better the shift must fit
 SMALLER = 0.95                          # below this share of the game's size the sky is compared too
 
 
@@ -139,6 +150,23 @@ def squares(rec):
                       'effekseerViewportSide): capture it again' % rec.get('tag'))
     k = c['size'][0] / c['screen'][0]
     return [(s['x'] * k, s['y'] * k, s['half'] * k) for s in c['drawSquares']]
+
+
+def target_place(rec):
+    """Where the effect stands, capture pixels. Not the square's centre: since engine 20270101.1 the square slides to
+    cover the screen, and a target at 340 of 1280 was read at 560. A record without `target` is trusted unless its square
+    touches the screen's edge exactly, where the engine stops the slide."""
+    sq = squares(rec)
+    if len(sq) != 1:
+        raise Refused('%d targets played it: give ours.origin' % len(sq))
+    c = rec['capture']
+    k, s = c['size'][0] / c['screen'][0], c['drawSquares'][0]
+    if s.get('target'):
+        return s['target']['x'] * k, s['target']['y'] * k
+    if any(abs(v - e) < 0.02 for v, n in ((s['x'], c['screen'][0]), (s['y'], c['screen'][1])) for e in (s['half'], n - s['half'])):
+        raise Refused('%s: the drawing square lies at the end of its slide (%g, %g) and the capture does not record the '
+                      "target's own place: capture it again, or give ours.origin" % (rec.get('tag'), s['x'], s['y']))
+    return sq[0][:2]
 
 
 # --- edge -----------------------------------------------------------------------------------------------------------
@@ -243,6 +271,144 @@ def crop(a, origin, k, box):
     im = [Image.fromarray(a[..., c].astype(np.float32)) for c in range(3)]
     src = (max(0.0, origin[0] + l * k), max(0.0, origin[1] - u * k), min(float(W), origin[0] + r * k), min(float(H), origin[1] - d * k))
     return np.stack([np.asarray(c.resize((int(round(r - l)), int(round(u - d))), Image.BOX, box=src)) for c in im], 2)
+
+
+def shown(g, box):
+    """The compared area of a 640 x 360 game picture, its ignored boxes out."""
+    (x, y), k, m = g['origin'], g.get('size', 1.0), np.zeros((H, W), bool)
+    m[max(0, int(y - box[3] * k)):max(0, int(y - box[2] * k)), max(0, int(x + box[0] * k)):max(0, int(x + box[1] * k))] = True
+    for x0, y0, x1, y1 in g.get('ignore') or []:
+        m[max(0, int(y0)):int(math.ceil(y1)), max(0, int(x0)):int(math.ceil(x1))] = False
+    return m
+
+
+def shift(a, b, mask, rx=24, ry=10):
+    """(px of 640 by which picture b lies off a, how many times smaller that makes their difference). a, b: half size, grey."""
+    h, w = a.shape
+    ys, xs = np.nonzero(mask[ry:h - ry, rx:w - rx])
+    if len(ys) < 64:
+        return 0.0, 1.0
+    at = (ys + ry) * w + xs + rx
+    if len(at) > 4000:                                               # enough points; every n-th would skip whole columns
+        at = np.random.default_rng(0).choice(at, 4000, replace=False)
+    p, b = a.ravel()[at], b.ravel()
+    off = {(dx, dy): float(np.abs(p - b[at + dy * w + dx]).mean()) for dy in range(-ry, ry + 1) for dx in range(-rx, rx + 1)}
+    dx, dy = min(off, key=lambda d: (off[d], abs(d[0]) + abs(d[1])))
+    return 2 * math.hypot(dx, dy), off[0, 0] / max(off[dx, dy], 1e-3)
+
+
+def camera_move(frames, seconds, mask):
+    """What moves the whole picture over these frames, in words, or None. A shift counts when the picture lies PAN px off
+    and fits PAN_FIT times better there: snow, a swaying enemy or a glow change the picture without shifting it."""
+    q = [f.mean(2).reshape(H // 2, 2, W // 2, 2).mean((1, 3)) for f in frames]
+    m = mask[::2, ::2]
+    moved = lambda i, j: (lambda s: s[0] if s[0] >= PAN and s[1] >= PAN_FIT else 0)(shift(q[i], q[j], m))
+    steps = [(moved(i, i + 1), seconds[i + 1]) for i in range(len(q) - 1)]
+    fast = [s for s in steps if s[0]]
+    if fast:
+        return 'up to %.0f px of 640 in 1/30 s, last at %.2f s' % (max(fast)[0], fast[-1][1])
+    slow = moved(0, -1) if len(q) > 2 else 0
+    return '%.0f px of 640 from its first picture to its last' % slow if slow else None
+
+
+def grey(a, half=False):
+    g = a.mean(2)
+    return g.reshape(H // 2, 2, W // 2, 2).mean((1, 3)) if half else g
+
+
+def place_of(p, b, x0, y0, rx, ry):
+    """(correlation, dx, dy): where within rx, ry of its place x0, y0 the patch p fits picture b best. Brightness and
+    contrast are left free, so an effect that lights the patch does not move it."""
+    h, w = p.shape
+    q = np.lib.stride_tricks.sliding_window_view(b[y0 - ry:y0 + h + ry, x0 - rx:x0 + w + rx], (h, w))[:, :, ::2]
+    q = q.reshape(q.shape[0] * q.shape[1], -1).astype(np.float32)
+    q -= q.mean(1, keepdims=True)
+    p = p[::2].ravel() - p[::2].mean()
+    c = (q @ p.astype(np.float32)) / (np.linalg.norm(p) * np.linalg.norm(q, axis=1) + 1e-3)
+    n = int(c.argmax())
+    return float(c[n]), n % (2 * rx + 1) - rx, n // (2 * rx + 1) - ry
+
+
+def phase_shift(a, b):
+    """(dx, dy, how clear): how far b's picture lies off a's, two cuts of the same place, by phase correlation of their
+    gradients: a change of light does not move it. Below a pixel from the peak's neighbours."""
+    h, w = a.shape
+    win = np.hanning(h)[:, None] * np.hanning(w)[None]
+    f = [np.fft.fft2((np.gradient(x)[0] + 1j * np.gradient(x)[1]) * win) for x in (b.astype(float), a.astype(float))]
+    q = f[0] * np.conj(f[1])
+    c = np.fft.ifft2(q / (np.abs(q) ** 0.7 + 1e-6)).real
+    y, x = np.unravel_index(c.argmax(), c.shape)
+    def top(l, r):
+        d = l + r - 2 * c[y, x]
+        return 0.0 if d >= -1e-12 else 0.5 * (l - r) / d
+    return ((x + w // 2) % w - w // 2 + top(c[y, x - 1], c[y, (x + 1) % w]), (y + h // 2) % h - h // 2 + top(c[y - 1, x], c[(y + 1) % h, x]),
+            float(c.max() / (c.std() + 1e-12)))
+
+
+def sway(rd, g, seconds):
+    """{frame: (dx, dy)} of game.steady's area against the middle of `empty`, and the line that says so. Read at every third
+    frame, doubtful readings dropped, a running median over the rest: a flash spoils single readings."""
+    name, (x0, y0, x1, y1) = Path(g['video']).name, [int(round(v)) for v in g['steady']['area']]
+    cut = lambda a: a[y0:y1, x0:x1]
+    mid = int(round(sum(g['empty']) * 30))
+    a = rd(mid / 60)
+    ref = cut(grey(a))
+    if min(ref.shape) < 24 or ref.std() < 3:
+        raise Refused('%s: nothing to follow in steady.area %s: it needs texture, and 24 px each way' % (name, g['steady']['area']))
+    lo, hi = int(min(seconds) * 60) - 12, int(max(seconds) * 60) + 15
+    at, got = [], []
+    for n in range(max(lo, 0), hi, 3):
+        b = rd(n / 60)
+        dx, dy, clear = phase_shift(ref, cut(grey(b)))
+        if clear >= CLEAR:
+            at.append(n)
+            got.append((dx, dy))
+    need = sorted({int(round(t * 60)) for t in seconds})
+    gap = max((min(abs(n - k) for k in at) for n in need), default=0) if at else 10 ** 6
+    if gap > 20:
+        raise Refused('%s: steady.area %s cannot be followed%s: give an area the effect does not cover'
+                      % (name, g['steady']['area'], '' if gap == 10 ** 6 else ', %.2f s from the nearest good reading' % (gap / 60)))
+    got = np.array(got)
+    pad = np.pad(got, ((4, 4), (0, 0)), 'edge')
+    med = np.array([np.median(pad[i:i + 9], 0) for i in range(len(got))])
+    lost = float((np.abs(got - med).max(1) > 2.5).mean())            # a covered area still gives clear peaks, but anywhere
+    if lost > 0.2:
+        raise Refused('%s: steady.area %s cannot be followed, %.0f %% of its readings disagree with their neighbours: give an '
+                      'area the effect does not cover' % (name, g['steady']['area'], 100 * lost))
+    k = float(g['steady'].get('share', 1))
+    move = {n: (k * np.interp(n, at, med[:, 0]), k * np.interp(n, at, med[:, 1])) for n in range(max(lo, 0), hi)}
+    m = np.array([move[n] for n in need if n in move])
+    return move, '%s: steadied, the backdrop moved %+.1f..%+.1f px across, %+.1f..%+.1f down (%d of %d readings, %.0f %% off the curve)' % (
+        name, m[:, 0].min(), m[:, 0].max(), m[:, 1].min(), m[:, 1].max(), len(at), len(range(max(lo, 0), hi, 3)), 100 * lost)
+
+
+def moved(a, dx, dy):
+    """Picture a with what lies dx, dy off brought back; the edge is repeated."""
+    for ax, d in ((1, dx), (0, dy)):
+        x = np.clip(np.arange(a.shape[ax]) + d, 0, a.shape[ax] - 1)
+        i = np.floor(x).astype(int)
+        f = (x - i).reshape((1, -1, 1) if ax else (-1, 1, 1)).astype(np.float32)
+        a = a.take(i, ax) * (1 - f) + a.take(np.minimum(i + 1, a.shape[ax] - 1), ax) * f
+    return a
+
+
+def stands_off(a, b, mask):
+    """px of 640 by which b's backdrop lies off a's, or 0; over 64 across or 20 down is not seen. Read in tiles: those an effect covers fit nowhere and drop out,
+    menus stay put, so two tiles must agree and be a third of those that read."""
+    a, b, m, got = grey(a, True), grey(b, True), mask[::2, ::2], []
+    for y in range(10, H // 2 - 49, 30):
+        for x in range(32, W // 2 - 79, 32):
+            t = np.s_[y:y + 40, x:x + 48]
+            if m[t].mean() > 0.9 and a[t].std() > 4:
+                c, dx, dy = place_of(a[t], b, x, y, 32, 10)
+                if c >= 0.85:
+                    got.append((2 * dx, 2 * dy))
+    far = [v for v in got if math.hypot(*v) >= PAN]
+    if len(far) < 2 or 3 * len(far) < len(got):
+        return 0
+    mid = np.median(far, 0)
+    near = [v for v in far if math.hypot(v[0] - mid[0], v[1] - mid[1]) <= 4]
+    return math.hypot(*mid) if len(near) >= 2 and 2 * len(near) >= len(far) else 0
 
 
 def span(v):
@@ -358,6 +524,8 @@ def load_config(path):
             raise Refused('a game video lacks %s' % ', '.join(miss))
         if any(len(x) != 3 for x in g['clock']) or len(g['empty']) != 2:
             raise Refused('clock stretches are [from, to, offset], empty is [from, to]')
+        if g.get('steady') and len(g['steady'].get('area') or []) != 4:
+            raise Refused('steady needs "area": [x0, y0, x1, y1]')
         if not Path(g['video']).is_file():
             raise Refused('no video %s' % g['video'])
     if not c['game']:
@@ -413,10 +581,10 @@ def run_footage(a):
     times = np.arange(int(round((t1 - t0) / dt)) + 1) * dt + t0
     origin = o.get('origin')
     if not origin:
-        sq = squares(casts[0].rec)
-        if len(sq) != 1:
-            raise Refused('%d targets played it: give ours.origin' % len(sq))
-        origin = sq[0][:2]
+        origin = target_place(casts[0].rec)
+    q = casts[0].rec['capture'].get('drawSquares') or [{}]
+    at_ours = 'ours %.0f, %.0f of 640 x 360: %s' % (origin[0], origin[1], 'given by the config' if o.get('origin') else
+        "the target's own place, as captured" if q[0].get('target') else 'an older capture, its square stands on the target')
     box = window(c['box'], origin, k)
     for g in c['game']:
         box = window(box, g['origin'], g.get('size', 1.0))
@@ -457,14 +625,37 @@ def run_footage(a):
     # our light at every frame, from three casts, to line each video up with
     curve = [[ours_net(i, t) for t in curve_t] for i in range(min(3, len(casts)))]
     ours_sky = [[sky(look(i, t), origin[0]) for t in times] for i in range(len(casts))] if sky else []
-    sides, sky_sides, info, warn, sheet = [], [], [], [], []
+    sides, sky_sides, info, warn, sheet, steadied = [], [], [], [], [], []
     with tempfile.TemporaryDirectory(prefix='lookcheck-') as tmp:
         for n, g in enumerate(c['game']):
             mask, d = masks[n], Path(tmp) / str(n)
             d.mkdir()
             fs = video_frames(g['video'], d)
             rd = lambda s: np.asarray(Image.open(fs[min(max(int(round(s * 60)), 0), len(fs) - 1)]).convert('RGB')).astype(np.float32)
-            gb = np.max([rd(s) for s in np.arange(g['empty'][0], g['empty'][1], 1 / 30)], 0)
+            es = np.arange(g['empty'][0], g['empty'][1], 1 / 30)
+            on = [t for t in times if video_second(g['clock'], t) is not None]
+            area = shown(g, box)
+            if g.get('steady'):
+                raw = rd
+                track, said = sway(raw, g, list(es) + [video_second(g['clock'], t) for t in curve_t if video_second(g['clock'], t) is not None])
+                steadied.append(said)
+                rd = lambda s, raw=raw, track=track: moved(raw(s), *track[min(max(int(round(s * 60)), min(track)), max(track))])
+            still = [rd(s) for s in es]
+            said_pan = camera_move(still, es, area)
+            if said_pan:
+                raise Refused('%s: the camera moves in the empty stretch %g-%g s (%s%s). Its brightest value is then a smear '
+                              "of the scene, taken off the game's light: give a stretch where the picture stands still, or game.steady"
+                              % (Path(g['video']).name, g['empty'][0], g['empty'][1], said_pan, ', steadied' if g.get('steady') else ''))
+            # steadied, menus move and the scene stands: only the compared area counts then
+            whole = area if g.get('steady') else shown(dict(g, origin=[0, H], size=1.0), (0, W, 0, H))
+            # one moment alone is a flash, not a camera
+            off = [(t, stands_off(still[len(still) // 2], rd(video_second(g['clock'], t)), whole)) for t in on]
+            off = [v for i, v in enumerate(off) if v[1] and (len(off) == 1 or any(off[j][1] for j in (i - 1, i + 1) if 0 <= j < len(off)))]
+            if off:
+                warn.append('%s: the camera stands elsewhere than in the empty stretch, up to %.0f px of 640, at %s s: the scene itself '
+                            'reads as light there%s' % (Path(g['video']).name, max(v[1] for v in off), ', '.join('%.2f' % v[0] for v in off),
+                                                        '' if g.get('steady') else ' (a stretch nearer to them, or game.steady)'))
+            gb = np.max(still, 0)
             at = lambda t: rd(video_second(g['clock'], t))
             none = dict.fromkeys(TOL, float('nan'))
             gm = lambda t: none if video_second(g['clock'], t) is None else metrics(
@@ -495,6 +686,9 @@ def run_footage(a):
     said, hung = sky_layers(c, key, origin, k, a.efk, a.project) if k < SMALLER and (a.efk or a.project) else ([], [])
     verdict = 'FAIL' if faults or sky_faults or hung else 'PASS'
     print('FOOTAGE %s: %d cast(s) against %d video(s), box %s game px' % (c['effect'], len(casts), len(c['game']), [round(v) for v in box]))
+    print('  ' + at_ours)
+    for v in steadied:
+        print('  ' + v)
     for v in info:
         print('  %s: %+d frame(s) ahead of ours' % (Path(v['video']).name, v['ahead_frames']))
     print('  per video: the game (ours, lowest-highest cast); then how far apart they are, + ours more, - ours less')

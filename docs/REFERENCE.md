@@ -92,7 +92,8 @@ stays for effects already kept in its format, each until its own next round:
 
 - a manifest builds with the 1.8 build unless it says `"runtime": {"efk18": false}`. Every
   manifest written before carries `runtime.efk18` (it was required), so none changed its
-  build; a new round of a 1.70 effect moves to 1.8 by setting it `true` or leaving it out;
+  build; a new round of a 1.70 effect moves to 1.8 by setting it `true` or leaving it out
+  (`runtime.eye`, beside it, is the battle camera distance: § Effect manifest and ledger);
 - `build_effekseer.py`, `ot2port_build.py`, `tsport_build.py`, `build_niagara.py` and
   `check_build.py` write with the 1.8 build unless given `--efk170` (`--efk18` is still
   accepted). A build script from before 2026-11-27 that passed neither now writes a 1.8
@@ -2372,10 +2373,37 @@ python tools/install/final.py --ids 2283 2284 --game BD2 --look <work>/look.json
 
 `<work>` is a folder `preview.py capture --work` wrote with at least six `--seeds` (each effect needs its own captures,
 the twin too). `edge` needs captures made since 2026-12-19, which record the engine's drawing square; it fails a glow or a
-streak that ends at it. `footage` compares mean light, width and height on screen with the game's videos at moments you
+streak that ends at it.
+Since engine 20270101.1 that square slides over the screen for every effect, so nothing is cut on a 16:9 screen and `edge` says
+`column off screen`; captures record where the engine put it. An older engine still cuts at a screen's height from the target.
+`footage` compares mean light, width and height on screen with the game's videos at moments you
 list; the config is described in the script's header. Read its lag line first: a wrong clock or a wrong `origin` reads as
 a wrong shape, and the origin should come from a capture of the same cast. It judges totals, so look at the sheet as well:
 it does not say where on the picture light is missing. With one video at a moment a small difference may be chance.
+
+**Where it reads, and against what (since 2027-01-01).** One study skill was called a third too bright at
+0.4-0.7 s; it was not. Two things in the check were wrong, and both are refused now:
+- the `empty` stretch had the camera still swinging. The check keeps each point's brightest value there, so the pan smeared the
+  caster and the pillars over the picture, and that smear was taken off the game's light only. A stretch whose compared area
+  shifts 6 px of 640 or more (between two samples, or from first to last) is refused, naming the last move; snow, swaying
+  enemies and glows do not shift the picture and pass. Of the 36 stretches in use then, three were refused;
+- our origin was the drawing square's centre, which on engine 20270101.1 is no longer the target (560 against 340 of 1280).
+  Captures record the target's own place now (`drawSquares[].target`). One without it whose square lies at the end of its slide
+  is refused: capture it again, or give `ours.origin`.
+
+**A camera that stood still in the stretch and stands elsewhere when the effect plays** smears just as much, and no test of the
+stretch can see it: the check warns, naming the moments (two in a row or more). The videos of three study skills do it.
+Two ways out:
+- one stretch of footage per view: list the video twice, each `clock` covering the moments of one view and each `empty` taken in
+  that same view (say: lit scene before the swing, dark scene after it, the swing itself left out);
+- `"steady": {"area": [0, 90, 135, 150], "share": 0.87}` in the game entry, for a camera that never rests. The backdrop in
+  `area` (px of 640 x 360, textured, away from the effect) is followed through the video and every frame is moved back. `share` is
+  how far the backdrop behind the effect moves for 1 px of it. It reproduces an earlier hand-made steadying
+  (0.70 / 0.53 / 0.68 at 0.7-0.9 s). It takes out a shift, no zoom. An area with no texture, or whose readings disagree, is refused, and what
+  is left in the stretch is refused and at the moments warned of as before.
+
+The output names our origin and where it comes from. A light left on by an earlier effect is scene, not effect: give a stretch
+that has it.
 
 **A round smaller than in the game: the sky (since 2026-12-20).** Skill F2 m9 plays at 0.68 of the game's size. Shrunk towards
 its ground point, the sky glow, which the game hangs above its screen, came to hang inside ours: the charge-up appeared in
@@ -2607,7 +2635,7 @@ python tools/effectjob/perspective.py "<project>/effects/Edited/BD2/SkillA-r8" -
      `--tilt` adds to the Root's fixed X, `--spin` to the Turn node's fixed Y. The file materials that read world space
      are rewritten (below).
   2. effectjob's own `_depth_squash`: a host with Scale (1, 1, depth) above the Root, `widths.py` and `camoffset.py`.
-     This is what a manifest's `install.depth_scale` writes.
+     This is what a manifest's `install.depth_scale` writes. A round built with a `runtime.eye` gives it as `--eye`.
   3. `edit` into `<out>/<name>-<role>.efkefc`, VERIFY required. Then `lint --strict --catalogue`, hlslcheck and traps.py
      on its materials, the rendering-node count against the 1024 cap, and `<stem>.diff.txt`: the dump against the
      source, with the host taken out.

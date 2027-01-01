@@ -254,12 +254,19 @@
   // The square the engine draws each played effect in (Sprite_Animation.effekseerViewportSide: 2 x the screen's height,
   // centred on the target), in game pixels: an effect ends in a straight edge at x +- half. tools/ingame/lookcheck.py
   // reads it: an all-enemies effect's edge was looked for at a single target's column (529) while a group's lay at 566 (2026-12-18).
+  // `target` is where the effect itself stands: lookcheck.py footage read a slid square's centre as that (2027-01-01).
   function drawSquares(renderer, ss, anim) {
     if (!Sprite_Animation.effekseerViewportSide || !Sprite_Animation.prototype.effekseerScreenPosition) return [];
     const half = Sprite_Animation.effekseerViewportSide(Graphics.height) / 2;
     return (ss._animationSprites || []).filter((s) => s._animation === anim && s._targets && s._targets.length).map((s) => {
-      const p = s.effekseerScreenPosition(renderer);
-      return { x: +p.x.toFixed(2), y: +p.y.toFixed(2), half };
+      const p = s.effekseerScreenPosition(renderer), target = { x: +p.x.toFixed(2), y: +p.y.toFixed(2) };
+      // The square's own place, asked of the engine: since 20270101.1 it slides over the screen for every effect (before,
+      // only for a fitted one), and the target's column is then no edge. Its rect counts canvas pixels, y from the bottom.
+      if (s.effekseerViewportRect) {
+        const c = Graphics._effekseerCanvas || renderer.view, r = s.effekseerViewportRect(renderer), k = Graphics.height / c.height;
+        if (Number.isFinite(r.x) && Number.isFinite(k)) { p.x = (r.x + r.side / 2) * k; p.y = Graphics.height - (r.y + r.side / 2) * k; }
+      }
+      return { x: +p.x.toFixed(2), y: +p.y.toFixed(2), half, target };
     });
   }
 

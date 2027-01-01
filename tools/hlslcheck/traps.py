@@ -21,6 +21,9 @@ Traps:
                 editor's HLSL build never sees code in a GLSL-only `#ifdef TEX2D` block, so hlslcheck passes it.
                 2026-11-23: five fire probes of an OT2 study skill all read 1.171 from flat quads
                 (out/edits/needle-rebuilds-20261123/probes/invalid). Use TEX2D(tex, uv, bias), as ot2port does.
+  bit-cast      a bit-pattern call (asint, asuint, asfloat, floatBitsToInt, ...): the first three are HLSL only, the
+                others GLSL ES 3.00, so the game drops the material while hlslcheck passes the HLSL ones. 2026-12-31:
+                One effect's floor glow kept the shader's fog-volume count as `asint(0.0)`. Write the value as a float.
 """
 import argparse
 import re
@@ -34,6 +37,7 @@ from hlslcheck import parse_efkmat  # noqa: E402
 NUM = re.compile(r'(?<![\w.$])(\d+\.\d*|\.\d+|\d+)([eE][-+]?\d+)?(?![\w.])')
 UNSQUASH = re.compile(r'normalize\(normalize\(worldNormal\) \+ [0-9.e+-]+ \* dot\(normalize\(worldNormal\), \$F3\$\(')
 GLSL3 = re.compile(r'(?<![\w$])(textureLod|textureGrad|textureProj\w*|textureOffset|texelFetch\w*|textureSize|texture)\s*\(')
+BITCAST = re.compile(r'(?<![\w$])(asint|asuint|asfloat|floatBitsToU?[iI]nt|u?intBitsToFloat)\s*\(')
 FACING_RAW = re.compile(r'step\(0\.0, dot\(normalize\(worldNormal\), normalize\(cameraPosition\.xyz - worldPos\)\)\)')
 
 
@@ -73,6 +77,12 @@ def check_code(code):
         if m:
             found.append(('glsl3-call', '%s() is GLSL ES 3.00; the game compiles GLSL ES 1.00 and the material draws flat '
                           'quads: use TEX2D(tex, uv, bias): %s' % (m.group(1), ln.strip()[:140])))
+            break
+    for ln in code.splitlines():
+        m = BITCAST.search(ln.split('//', 1)[0])
+        if m:
+            found.append(('bit-cast', '%s() is not in GLSL ES 1.00: the game drops the material (flat quads): write the '
+                          'value as a float: %s' % (m.group(1), ln.strip()[:140])))
             break
     return found
 
